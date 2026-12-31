@@ -2,6 +2,10 @@
 
 All notable changes to the "antigravity-project-tracker" extension will be documented in this file.
 
+## [1.4.2]
+### Added
+- **Expandable Dirty Changes Tree Section**: Expanding any dirty Git project now shows a collapsible **Dirty Changes (N)** node (with status breakdown like `2 Modified, 1 Deleted`) listing every modified, untracked, added, deleted, renamed, copied, or conflicted file with color-coded diff icons, staged/unstaged labels, and click-to-open support.
+
 ## [1.4.1]
 ### Fixed
 - **Strict Folder Deduplication**: Guaranteed that watched parent folders (`project-tracker.watchedFolders`) and tracked project folders (`tracked_projects.json`) never contain duplicates—normalizing trailing slashes, mixed path separators, and Windows/macOS path casing across settings load/change, adding/importing/relocating folders, and MCP reads, while automatically merging metadata (pins, tags, aliases, icons, colors, repo info) when deduplicating.

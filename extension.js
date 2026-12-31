@@ -309,6 +309,7 @@ function activate(context) {
             scripts: [],
             isDirty: cachedStatus ? cachedStatus.isDirty : false,
             gitDiffCount: cachedStatus ? cachedStatus.count : 0,
+            dirtyFiles: cachedStatus && Array.isArray(cachedStatus.dirtyFiles) ? cachedStatus.dirtyFiles : [],
             isBehind: cachedStatus ? cachedStatus.isBehind : false,
             behindCount: cachedStatus ? cachedStatus.behindCount : 0,
             isAhead: cachedStatus ? cachedStatus.isAhead : false,
@@ -350,6 +351,7 @@ function activate(context) {
             scripts,
             isDirty: false,
             gitDiffCount: 0,
+            dirtyFiles: [],
             isBehind: false,
             behindCount: 0,
             isAhead: false,
@@ -366,6 +368,7 @@ function activate(context) {
             const gitStatus = await checkGitStatus(projectPath, { shouldFetch });
             metadata.isDirty = gitStatus.isDirty;
             metadata.gitDiffCount = gitStatus.count;
+            metadata.dirtyFiles = Array.isArray(gitStatus.dirtyFiles) ? gitStatus.dirtyFiles : [];
             metadata.isBehind = gitStatus.isBehind;
             metadata.behindCount = gitStatus.behindCount;
             metadata.isAhead = gitStatus.isAhead;
@@ -389,6 +392,7 @@ function activate(context) {
                 branch: metadata.branch,
                 isDirty: metadata.isDirty,
                 count: metadata.gitDiffCount,
+                dirtyFiles: metadata.dirtyFiles,
                 isBehind: metadata.isBehind,
                 behindCount: metadata.behindCount,
                 isAhead: metadata.isAhead,
@@ -948,6 +952,29 @@ function activate(context) {
                         children.push(branchItem);
                     }
 
+                    if (metadata.isDirty && metadata.dirtyFiles && metadata.dirtyFiles.length > 0) {
+                        const countsByStatus = {};
+                        for (const df of metadata.dirtyFiles) {
+                            countsByStatus[df.status] = (countsByStatus[df.status] || 0) + 1;
+                        }
+                        const breakdown = Object.entries(countsByStatus)
+                            .map(([st, cnt]) => `${cnt} ${st}`)
+                            .join(', ');
+
+                        const dirtyNode = new ProjectItem(
+                            `Dirty Changes (${metadata.dirtyFiles.length})`,
+                            vscode.TreeItemCollapsibleState.Collapsed,
+                            element.projectPath,
+                            'dirty-list'
+                        );
+                        dirtyNode.description = breakdown;
+                        dirtyNode.tooltip = `Uncommitted Git changes: ${breakdown}\nExpand to see changed files`;
+                        dirtyNode.iconPath = new vscode.ThemeIcon('diff', new vscode.ThemeColor('charts.yellow'));
+                        dirtyNode.dirtyFiles = metadata.dirtyFiles;
+                        dirtyNode.contextValue = 'dirtySection';
+                        children.push(dirtyNode);
+                    }
+
                     const branchesItem = new ProjectItem(
                         'Branches',
                         vscode.TreeItemCollapsibleState.Collapsed,
@@ -1149,6 +1176,61 @@ function activate(context) {
                     };
                     return item;
                 });
+            }
+
+            if (element.type === 'dirty-list') {
+                const MAX_DIRTY_SHOWN = 100;
+                const list = element.dirtyFiles || [];
+                const visible = list.slice(0, MAX_DIRTY_SHOWN);
+                const items = visible.map(df => {
+                    const label = df.origPath ? `${df.origPath} → ${df.path}` : df.path;
+                    const item = new ProjectItem(label, vscode.TreeItemCollapsibleState.None, element.projectPath, 'dirty-file');
+                    const stageTag = df.staged && !df.unstaged ? ' (staged)' : (df.staged && df.unstaged ? ' (staged + unstaged)' : '');
+                    item.description = `${df.code.trim() || '?'} • ${df.status}${stageTag}`;
+
+                    let iconId = 'diff-modified';
+                    let iconColor = new vscode.ThemeColor('charts.yellow');
+                    if (df.status === 'Deleted') {
+                        iconId = 'diff-removed';
+                        iconColor = new vscode.ThemeColor('charts.red');
+                    } else if (df.status === 'Added' || df.status === 'Untracked') {
+                        iconId = 'diff-added';
+                        iconColor = new vscode.ThemeColor('charts.green');
+                    } else if (df.status === 'Renamed' || df.status === 'Copied') {
+                        iconId = 'diff-renamed';
+                        iconColor = new vscode.ThemeColor('charts.blue');
+                    } else if (df.status === 'Conflict') {
+                        iconId = 'warning';
+                        iconColor = new vscode.ThemeColor('errorForeground');
+                    }
+                    item.iconPath = new vscode.ThemeIcon(iconId, iconColor);
+                    item.contextValue = 'dirtyFile';
+
+                    const fullPath = element.projectPath ? path.join(element.projectPath, df.path) : null;
+                    if (df.status !== 'Deleted' && fullPath && fs.existsSync(fullPath)) {
+                        item.tooltip = `${df.path}\nStatus: ${df.status}${stageTag}\nClick to open file`;
+                        item.command = {
+                            command: 'vscode.open',
+                            title: 'Open Changed File',
+                            arguments: [vscode.Uri.file(fullPath)]
+                        };
+                    } else {
+                        item.tooltip = `${df.path}\nStatus: ${df.status}${stageTag}${df.status === 'Deleted' ? '\nFile deleted locally' : ''}`;
+                    }
+                    return item;
+                });
+
+                if (list.length > MAX_DIRTY_SHOWN) {
+                    const moreItem = new ProjectItem(
+                        `... and ${list.length - MAX_DIRTY_SHOWN} more changed file(s)`,
+                        vscode.TreeItemCollapsibleState.None,
+                        null,
+                        'info'
+                    );
+                    moreItem.iconPath = new vscode.ThemeIcon('ellipsis');
+                    items.push(moreItem);
+                }
+                return items;
             }
 
             if (element.type === 'team') {

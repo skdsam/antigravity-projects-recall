@@ -163,20 +163,53 @@ test('trimProjectsPreservingPinned never drops pinned projects', () => {
     assert.ok(trimmed.some(p => p.name === 'u1'));
 });
 
-test('parseGitStatusPorcelain extracts branch, ahead, behind, and dirty count', () => {
-    const diverged = parseGitStatusPorcelain('## main...origin/main [ahead 2, behind 3]\n M extension.js\n?? test.js\n');
+test('parseGitStatusPorcelain extracts branch, ahead, behind, dirty count, and dirtyFiles', () => {
+    const diverged = parseGitStatusPorcelain(
+        '## main...origin/main [ahead 2, behind 3]\n' +
+        ' M extension.js\n' +
+        '?? test.js\n' +
+        ' D ref2.jpg\n' +
+        'R  old.txt -> new.txt\n' +
+        'A  "docs/my file.md"\n'
+    );
     assert.equal(diverged.branch, 'main');
     assert.equal(diverged.aheadCount, 2);
     assert.equal(diverged.behindCount, 3);
     assert.equal(diverged.isAhead, true);
     assert.equal(diverged.isBehind, true);
     assert.equal(diverged.isDirty, true);
-    assert.equal(diverged.count, 2);
+    assert.equal(diverged.count, 5);
+    assert.equal(diverged.dirtyFiles.length, 5);
+    assert.deepEqual(diverged.dirtyFiles[0], {
+        code: ' M',
+        path: 'extension.js',
+        origPath: null,
+        status: 'Modified',
+        staged: false,
+        unstaged: true
+    });
+    assert.deepEqual(diverged.dirtyFiles[1], {
+        code: '??',
+        path: 'test.js',
+        origPath: null,
+        status: 'Untracked',
+        staged: false,
+        unstaged: false
+    });
+    assert.equal(diverged.dirtyFiles[2].status, 'Deleted');
+    assert.equal(diverged.dirtyFiles[2].path, 'ref2.jpg');
+    assert.equal(diverged.dirtyFiles[3].status, 'Renamed');
+    assert.equal(diverged.dirtyFiles[3].origPath, 'old.txt');
+    assert.equal(diverged.dirtyFiles[3].path, 'new.txt');
+    assert.equal(diverged.dirtyFiles[4].status, 'Added');
+    assert.equal(diverged.dirtyFiles[4].path, 'docs/my file.md');
+    assert.equal(diverged.dirtyFiles[4].staged, true);
 
     const freshRepo = parseGitStatusPorcelain('## No commits yet on main\n');
     assert.equal(freshRepo.branch, 'main');
     assert.equal(freshRepo.isDirty, false);
     assert.equal(freshRepo.count, 0);
+    assert.deepEqual(freshRepo.dirtyFiles, []);
 });
 
 test('formatSyncBadge strictly stays within VS Code 2-character limit', () => {
