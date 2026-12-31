@@ -11,7 +11,9 @@ const {
     getProjectGitRemotesSync,
     parseGitStatusPorcelain,
     formatSyncBadge,
-    detectTechAndFiles
+    detectTechAndFiles,
+    detectProjectScripts,
+    findDuplicateRepos
 } = require('../lib/gitUtils');
 
 const {
@@ -24,8 +26,15 @@ const {
     mergeSyncedRepoMetadata,
     parseLinkHeaderNext,
     runWithConcurrency,
-    normalizePathKey
+    normalizePathKey,
+    matchesStatusPreset,
+    computeProjectSummary
 } = require('../lib/projectUtils');
+
+const {
+    buildGitHubBadgedSvg,
+    ensureGitHubBadgedIconFiles
+} = require('../lib/iconUtils');
 
 test('normalizeGitHubRemote handles HTTPS, SSH, credentials, and trailing slashes', () => {
     const cases = [
@@ -310,5 +319,109 @@ test('package.json commands, menus, and extension.js registrations stay in sync'
             extSrc.includes(`registerCommand('${cmd}'`),
             `Declared command "${cmd}" is not registered in extension.js`
         );
+    }
+});
+
+test('buildGitHubBadgedSvg and ensureGitHubBadgedIconFiles generate cached dual SVGs', () => {
+    const svgDark = buildGitHubBadgedSvg('package', 'charts.blue', 'dark');
+    assert.ok(svgDark.includes('<svg'));
+    assert.ok(svgDark.includes('#3794ff'));
+    assert.ok(svgDark.includes('<circle cx="11.5" cy="11.5"'));
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-icons-test-'));
+    try {
+        const files = ensureGitHubBadgedIconFiles(tmpDir, 'rocket', 'charts.red');
+        assert.ok(fs.existsSync(files.light));
+        assert.ok(fs.existsSync(files.dark));
+        assert.ok(fs.readFileSync(files.light, 'utf8').includes('#e51400'));
+        assert.ok(fs.readFileSync(files.dark, 'utf8').includes('#f14c4c'));
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('detectProjectScripts discovers package.json, Makefile, and pyproject.toml scripts', () => {
+    const repoRoot = path.resolve(__dirname, '..');
+    const repoScripts = detectProjectScripts(repoRoot);
+    assert.ok(repoScripts.some(s => s.name === 'test' && s.command === 'npm run test'));
+    assert.ok(repoScripts.some(s => s.name === 'package' && s.command === 'npm run package'));
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-scripts-test-'));
+    try {
+        fs.writeFileSync(path.join(tmpDir, 'Makefile'), 'build:\n\techo build\nlint:\n\techo lint\n');
+        fs.writeFileSync(path.join(tmpDir, 'pyproject.toml'), '[project.scripts]\nmy-cli = "app.main:run"\n');
+        const found = detectProjectScripts(tmpDir);
+        assert.ok(found.some(s => s.name === 'build' && s.command === 'make build'));
+        assert.ok(found.some(s => s.name === 'my-cli' && s.source === 'pyproject.toml'));
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('matchesStatusPreset and computeProjectSummary compute accurate live counts', () => {
+    const projects = [
+        { name: 'a', path: '/e/a', repoFullName: 'u/a' },
+        { name: 'b', path: '/e/b', repoFullName: 'u/b' },
+        { name: 'c', path: '/e/c' },
+        { name: 'd', path: '/m/d' }
+    ];
+    const existsFn = (p) => p.startsWith('/e/');
+    const statusMap = new Map([
+        [normalizePathKey('/e/a'), { isBehind: true, isAhead: false, isDirty: true, healthIssue: null }],
+        [normalizePathKey('/e/b'), { isBehind: false, isAhead: true, isDirty: false, healthIssue: 'dubious-ownership' }]
+    ]);
+
+    const summary = computeProjectSummary(projects, { existsFn, statusMap });
+    assert.equal(summary.total, 4);
+    assert.equal(summary.existing, 3);
+    assert.equal(summary.missing, 1);
+    assert.equal(summary.github, 2);
+    assert.equal(summary.localOnly, 1);
+    assert.equal(summary.behind, 1);
+    assert.equal(summary.ahead, 1);
+    assert.equal(summary.dirty, 1);
+    assert.equal(summary.healthIssues, 1);
+
+    assert.equal(matchesStatusPreset(projects[0], 'behind', { exists: true, status: statusMap.get(normalizePathKey('/e/a')), hasGitHub: true }), true);
+    assert.equal(matchesStatusPreset(projects[2], 'local-only', { exists: true, status: null, hasGitHub: false }), true);
+    assert.equal(matchesStatusPreset(projects[1], 'health', { exists: true, status: statusMap.get(normalizePathKey('/e/b')), hasGitHub: true }), true);
+    assert.equal(matchesStatusPreset(projects[3], 'missing', { exists: false }), true);
+});
+
+test('findDuplicateRepos detects duplicates and identifies latest vs older merged copy', async () => {
+    const { execFileSync } = require('child_process');
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pt-dupes-test-'));
+    try {
+        const repoA = path.join(tmpRoot, 'copy-old');
+        const repoB = path.join(tmpRoot, 'copy-new');
+        fs.mkdirSync(repoA);
+
+        const git = (cwd, args) => execFileSync('git', args, { cwd, stdio: 'ignore' });
+        git(repoA, ['init']);
+        git(repoA, ['config', 'user.email', 'test@example.com']);
+        git(repoA, ['config', 'user.name', 'Test User']);
+        git(repoA, ['remote', 'add', 'origin', 'https://github.com/skdsam/sample-dupe.git']);
+        fs.writeFileSync(path.join(repoA, 'a.txt'), 'v1');
+        git(repoA, ['add', '.']);
+        git(repoA, ['commit', '-m', 'v1']);
+
+        // Clone repoA to repoB and add a newer commit
+        execFileSync('git', ['clone', repoA, repoB], { stdio: 'ignore' });
+        git(repoB, ['config', 'user.email', 'test@example.com']);
+        git(repoB, ['config', 'user.name', 'Test User']);
+        git(repoB, ['remote', 'set-url', 'origin', 'git@github.com:skdsam/sample-dupe.git']);
+        fs.writeFileSync(path.join(repoB, 'b.txt'), 'v2');
+        git(repoB, ['add', '.']);
+        git(repoB, ['commit', '-m', 'v2']);
+
+        const dupes = await findDuplicateRepos([repoA, repoB]);
+        assert.equal(dupes.length, 1);
+        assert.equal(dupes[0].repoFullName.toLowerCase(), 'skdsam/sample-dupe');
+        assert.equal(dupes[0].sameCommit, false);
+        assert.equal(dupes[0].folders[0].folder, 'copy-new');
+        assert.equal(dupes[0].folders[1].folder, 'copy-old');
+        assert.equal(dupes[0].folders[1].isAncestorOfLatest, true);
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
 });

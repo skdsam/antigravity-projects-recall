@@ -10,6 +10,10 @@ const {
     getGitBranchSync,
     formatSyncBadge,
     checkGitStatus,
+    trustRepository,
+    pullFastForward,
+    detectProjectScripts,
+    findDuplicateRepos,
     getLocalBranches,
     getGitActivity,
     getTopContributors,
@@ -30,18 +34,32 @@ const {
     groupProjects,
     extractSyncableMetadata,
     mergeSyncedRepoMetadata,
-    parseLinkHeaderNext,
-    runWithConcurrency
+    runWithConcurrency,
+    matchesStatusPreset,
+    computeProjectSummary
 } = require('./lib/projectUtils');
+
+const {
+    ensureGitHubBadgedIconFiles
+} = require('./lib/iconUtils');
+
+const {
+    fetchAllUserRepos,
+    fetchRepoBranches,
+    fetchRepoLiveInfo,
+    createGitHubRepo
+} = require('./lib/githubApi');
 
 const REPO_METADATA_SYNC_KEY = 'project-tracker.repoMetadata';
 const GITHUB_REPOS_CACHE_TTL = 5 * 60 * 1000; // 5 minutes
+const GITHUB_LIVE_INFO_TTL = 3 * 60 * 1000; // 3 minutes
 const METADATA_CONCURRENCY = 5;
 
 function activate(context) {
     const storageDir = getStorageDir();
     const storagePath = getStoragePath();
     const openRequestPath = getOpenRequestPath();
+    const iconCacheDir = path.join(context.globalStorageUri.fsPath, 'icons');
 
     // Enable Settings Sync for per-repo metadata across machines
     try {
@@ -62,7 +80,9 @@ function activate(context) {
             gitFetchIntervalMinutes: cfg.get('gitFetchIntervalMinutes', 10),
             maxTrackedProjects: cfg.get('maxTrackedProjects', 100),
             watchedFolders: cfg.get('watchedFolders', []),
-            syncMetadataByRepo: cfg.get('syncMetadataByRepo', true)
+            syncMetadataByRepo: cfg.get('syncMetadataByRepo', true),
+            showGitHubCornerBadge: cfg.get('showGitHubCornerBadge', true),
+            showGitHubLiveInfo: cfg.get('showGitHubLiveInfo', true)
         };
     }
 
@@ -179,17 +199,16 @@ function activate(context) {
         return changed;
     }
 
-    // GitHub Session & Repo Cache
+    // GitHub Session, Repos & Live Repo Info Caches
     let cachedSession = null;
-    let githubReposCache = {
-        repos: null,
-        timestamp: 0
-    };
+    let githubReposCache = { repos: null, timestamp: 0 };
+    const githubLiveInfoCache = new Map();
 
     context.subscriptions.push(vscode.authentication.onDidChangeSessions((e) => {
         if (e.provider.id === 'github') {
             cachedSession = null;
             githubReposCache = { repos: null, timestamp: 0 };
+            githubLiveInfoCache.clear();
             projectDataProvider.refresh(false);
         }
     }));
@@ -208,60 +227,6 @@ function activate(context) {
         }
     }
 
-    function githubApiGet(urlOrPath, token) {
-        return new Promise((resolve) => {
-            let options;
-            if (urlOrPath.startsWith('http://') || urlOrPath.startsWith('https://')) {
-                const parsed = new URL(urlOrPath);
-                options = {
-                    hostname: parsed.hostname,
-                    path: parsed.pathname + parsed.search,
-                    method: 'GET',
-                    headers: {
-                        'Authorization': `token ${token}`,
-                        'User-Agent': 'vscode-project-tracker',
-                        'Accept': 'application/vnd.github+json'
-                    }
-                };
-            } else {
-                options = {
-                    hostname: 'api.github.com',
-                    path: urlOrPath,
-                    method: 'GET',
-                    headers: {
-                        'Authorization': `token ${token}`,
-                        'User-Agent': 'vscode-project-tracker',
-                        'Accept': 'application/vnd.github+json'
-                    }
-                };
-            }
-
-            const req = https.request(options, (res) => {
-                let data = '';
-                res.on('data', (chunk) => { data += chunk; });
-                res.on('end', () => {
-                    try {
-                        const parsed = JSON.parse(data);
-                        resolve({
-                            statusCode: res.statusCode,
-                            headers: res.headers,
-                            body: parsed
-                        });
-                    } catch {
-                        resolve({ statusCode: res.statusCode, headers: res.headers, body: null });
-                    }
-                });
-            });
-
-            req.on('error', () => resolve({ statusCode: 0, headers: {}, body: null }));
-            req.setTimeout(15000, () => {
-                req.destroy();
-                resolve({ statusCode: 0, headers: {}, body: null });
-            });
-            req.end();
-        });
-    }
-
     async function fetchGitHubRepos(forceRefresh = false) {
         const session = await getGitHubSession(true);
         if (!session) return [];
@@ -275,50 +240,31 @@ function activate(context) {
             return githubReposCache.repos;
         }
 
-        const allRepos = [];
-        let nextUrl = '/user/repos?sort=updated&per_page=100';
-        const MAX_PAGES = 10; // Up to 1,000 repos
-        let page = 0;
-
-        while (nextUrl && page < MAX_PAGES) {
-            page++;
-            const res = await githubApiGet(nextUrl, session.accessToken);
-            if (res.statusCode !== 200 || !Array.isArray(res.body)) {
-                break;
-            }
-            for (const r of res.body) {
-                allRepos.push({
-                    name: r.name,
-                    fullName: r.full_name,
-                    url: r.clone_url,
-                    htmlUrl: r.html_url,
-                    description: r.description,
-                    private: Boolean(r.private),
-                    defaultBranch: r.default_branch,
-                    updatedAt: r.updated_at
-                });
-            }
-            nextUrl = parseLinkHeaderNext(res.headers.link);
-        }
-
-        githubReposCache = {
-            repos: allRepos,
-            timestamp: Date.now()
-        };
-        return allRepos;
+        const repos = await fetchAllUserRepos(session.accessToken, 10);
+        githubReposCache = { repos, timestamp: Date.now() };
+        return repos;
     }
 
     async function fetchGitHubBranches(repoFullName) {
         const session = await getGitHubSession(true);
         if (!session || !repoFullName) return [];
+        return fetchRepoBranches(repoFullName, session.accessToken);
+    }
 
-        const res = await githubApiGet(`/repos/${repoFullName}/branches?per_page=100`, session.accessToken);
-        if (res.statusCode === 200 && Array.isArray(res.body)) {
-            return res.body
-                .map(b => b.name)
-                .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+    async function getRepoLiveInfoCached(repoFullName, forceRefresh = false) {
+        if (!repoFullName) return null;
+        const session = await getGitHubSession(true);
+        if (!session) return null;
+
+        const key = repoFullName.toLowerCase();
+        const cached = githubLiveInfoCache.get(key);
+        if (!forceRefresh && cached && (Date.now() - cached.fetchedAt < GITHUB_LIVE_INFO_TTL)) {
+            return cached;
         }
-        return [];
+
+        const info = await fetchRepoLiveInfo(repoFullName, session.accessToken);
+        githubLiveInfoCache.set(key, info);
+        return info;
     }
 
     // Per-project status & metadata cache (keyed by normalizePathKey(path))
@@ -326,6 +272,7 @@ function activate(context) {
     const metadataCache = new Map();
     let backgroundRefreshRunning = false;
     let activeFilterText = '';
+    let activeStatusPreset = 'all';
 
     function buildFastMetadata(projectPath) {
         const key = normalizePathKey(projectPath);
@@ -346,12 +293,15 @@ function activate(context) {
             branch: cachedStatus ? (cachedStatus.branch || branch) : branch,
             tech,
             files,
+            scripts: [],
             isDirty: cachedStatus ? cachedStatus.isDirty : false,
             gitDiffCount: cachedStatus ? cachedStatus.count : 0,
             isBehind: cachedStatus ? cachedStatus.isBehind : false,
             behindCount: cachedStatus ? cachedStatus.behindCount : 0,
             isAhead: cachedStatus ? cachedStatus.isAhead : false,
             aheadCount: cachedStatus ? cachedStatus.aheadCount : 0,
+            healthIssue: cachedStatus ? cachedStatus.healthIssue : null,
+            healthMessage: cachedStatus ? cachedStatus.healthMessage : null,
             sparkline: '',
             contributors: [],
             hydrated: false
@@ -376,6 +326,7 @@ function activate(context) {
 
         const remoteInfo = await getProjectGitRemotesAsync(projectPath);
         const { tech, files } = detectTechAndFiles(projectPath);
+        const scripts = detectProjectScripts(projectPath);
 
         const metadata = {
             isGitRepo: remoteInfo.isGitRepo,
@@ -383,12 +334,15 @@ function activate(context) {
             branch: remoteInfo.isGitRepo ? getGitBranchSync(projectPath) : null,
             tech,
             files,
+            scripts,
             isDirty: false,
             gitDiffCount: 0,
             isBehind: false,
             behindCount: 0,
             isAhead: false,
             aheadCount: 0,
+            healthIssue: null,
+            healthMessage: null,
             sparkline: '',
             contributors: [],
             hydrated: true,
@@ -403,16 +357,20 @@ function activate(context) {
             metadata.behindCount = gitStatus.behindCount;
             metadata.isAhead = gitStatus.isAhead;
             metadata.aheadCount = gitStatus.aheadCount;
+            metadata.healthIssue = gitStatus.healthIssue || null;
+            metadata.healthMessage = gitStatus.healthMessage || null;
             if (gitStatus.branch) {
                 metadata.branch = gitStatus.branch;
             }
 
-            const [sparkline, contributors] = await Promise.all([
-                getGitActivity(projectPath),
-                getTopContributors(projectPath)
-            ]);
-            metadata.sparkline = sparkline;
-            metadata.contributors = contributors;
+            if (!metadata.healthIssue) {
+                const [sparkline, contributors] = await Promise.all([
+                    getGitActivity(projectPath),
+                    getTopContributors(projectPath)
+                ]);
+                metadata.sparkline = sparkline;
+                metadata.contributors = contributors;
+            }
 
             gitStatusCache.set(key, {
                 branch: metadata.branch,
@@ -422,6 +380,8 @@ function activate(context) {
                 behindCount: metadata.behindCount,
                 isAhead: metadata.isAhead,
                 aheadCount: metadata.aheadCount,
+                healthIssue: metadata.healthIssue,
+                healthMessage: metadata.healthMessage,
                 timestamp: now,
                 fetchTimestamp: shouldFetch ? now : (prevStatus ? prevStatus.fetchTimestamp : 0)
             });
@@ -462,6 +422,7 @@ function activate(context) {
             if (storageChanged) {
                 saveProjects(projects);
             }
+            updateViewDescription();
             projectDataProvider.fireOnly();
             projectDecorationProvider.refresh();
         } catch (e) {
@@ -498,12 +459,20 @@ function activate(context) {
 
         provideFileDecoration(uri) {
             if (!uri || uri.scheme !== 'file') return undefined;
-            // O(1) in-memory lookup: zero synchronous disk reads!
             const key = normalizePathKey(uri.fsPath);
             if (!projectsIndexByPath.has(key)) return undefined;
 
             const cache = gitStatusCache.get(key);
             if (!cache) return undefined;
+
+            if (cache.healthIssue) {
+                return {
+                    badge: '!',
+                    tooltip: cache.healthMessage || 'Git repository health issue',
+                    color: new vscode.ThemeColor('editorWarning.foreground'),
+                    propagate: false
+                };
+            }
 
             const badge = formatSyncBadge(cache.aheadCount, cache.behindCount);
             if (!badge) return undefined;
@@ -542,10 +511,14 @@ function activate(context) {
     };
 
     function createProjectTreeItem(p) {
+        const cfg = getConfig();
         const exists = fs.existsSync(p.path);
         const relTime = getRelativeTimeString(p.lastAccessed);
         const metadata = exists ? buildFastMetadata(p.path) : null;
         const displayName = getDisplayName(p);
+        const repoFullName = (metadata && metadata.githubRepo && metadata.githubRepo.fullName) || p.repoFullName;
+        const hasGitHub = Boolean(exists && repoFullName);
+        const hasHealthIssue = Boolean(exists && metadata && metadata.healthIssue);
 
         const labelTitle = (exists && metadata && metadata.gitDiffCount > 0)
             ? `${displayName} [${metadata.gitDiffCount}]`
@@ -558,13 +531,17 @@ function activate(context) {
             typeIcon = techIconMap[metadata.tech[0]] || 'symbol-folder';
         }
 
-        if (!exists) typeIcon = 'error';
-
-        let iconColor = p.color ? new vscode.ThemeColor(p.color) : undefined;
-        if (exists && metadata && metadata.isBehind && !p.color) {
-            iconColor = new vscode.ThemeColor('errorForeground');
-        } else if (exists && metadata && metadata.isAhead && !p.color) {
-            iconColor = new vscode.ThemeColor('charts.blue');
+        let colorId = p.color || null;
+        if (!exists) {
+            typeIcon = 'error';
+            colorId = 'errorForeground';
+        } else if (hasHealthIssue) {
+            typeIcon = 'warning';
+            colorId = 'editorWarning.foreground';
+        } else if (metadata && metadata.isBehind && !p.color) {
+            colorId = 'errorForeground';
+        } else if (metadata && metadata.isAhead && !p.color) {
+            colorId = 'charts.blue';
         }
 
         const item = new ProjectItem(
@@ -574,18 +551,35 @@ function activate(context) {
             'project'
         );
 
-        item.iconPath = new vscode.ThemeIcon(typeIcon, iconColor);
+        // Dual Project + GitHub corner-badged composite icon when connected to GitHub
+        if (hasGitHub && cfg.showGitHubCornerBadge && !hasHealthIssue) {
+            try {
+                const dualIcons = ensureGitHubBadgedIconFiles(iconCacheDir, typeIcon, colorId);
+                item.iconPath = {
+                    light: vscode.Uri.file(dualIcons.light),
+                    dark: vscode.Uri.file(dualIcons.dark)
+                };
+            } catch {
+                item.iconPath = new vscode.ThemeIcon(typeIcon, colorId ? new vscode.ThemeColor(colorId) : undefined);
+            }
+        } else {
+            item.iconPath = new vscode.ThemeIcon(typeIcon, colorId ? new vscode.ThemeColor(colorId) : undefined);
+        }
 
         const descParts = [];
         if (exists && metadata) {
-            if (metadata.branch) {
-                descParts.push(`🌿 ${metadata.branch}${metadata.isDirty ? '*' : ''}`);
+            if (hasHealthIssue) {
+                descParts.push('⚠️ Ownership issue');
+            } else {
+                if (metadata.branch) {
+                    descParts.push(`🌿 ${metadata.branch}${metadata.isDirty ? '*' : ''}`);
+                }
+                const syncParts = [];
+                if (metadata.aheadCount > 0) syncParts.push(`↑${metadata.aheadCount}`);
+                if (metadata.behindCount > 0) syncParts.push(`↓${metadata.behindCount}`);
+                if (syncParts.length > 0) descParts.push(syncParts.join(' '));
+                if (metadata.sparkline && metadata.sparkline.trim()) descParts.push(metadata.sparkline);
             }
-            const syncParts = [];
-            if (metadata.aheadCount > 0) syncParts.push(`↑${metadata.aheadCount}`);
-            if (metadata.behindCount > 0) syncParts.push(`↓${metadata.behindCount}`);
-            if (syncParts.length > 0) descParts.push(syncParts.join(' '));
-            if (metadata.sparkline && metadata.sparkline.trim()) descParts.push(metadata.sparkline);
         }
         if (Array.isArray(p.tags) && p.tags.length > 0) {
             descParts.push(p.tags.map(t => `#${t}`).join(' '));
@@ -598,9 +592,15 @@ function activate(context) {
             `${p.pinned ? '📌 ' : ''}${displayName}${p.alias ? ` (folder: ${p.name})` : ''}`,
             p.path
         ];
-        const repoFullName = (metadata && metadata.githubRepo && metadata.githubRepo.fullName) || p.repoFullName;
-        if (repoFullName) tooltipLines.push(`GitHub: ${repoFullName}`);
+        if (repoFullName) {
+            tooltipLines.push(`GitHub: ${repoFullName}`);
+        } else if (exists) {
+            tooltipLines.push('GitHub: Local-only (right-click to Publish to GitHub)');
+        }
         if (exists && metadata) {
+            if (hasHealthIssue) {
+                tooltipLines.push(`Warning: ${metadata.healthMessage}`);
+            }
             if (metadata.branch) tooltipLines.push(`Branch: ${metadata.branch}${metadata.isDirty ? ` (${metadata.gitDiffCount} changed)` : ''}`);
             if (metadata.behindCount > 0) tooltipLines.push(`Behind remote: ${metadata.behindCount}`);
             if (metadata.aheadCount > 0) tooltipLines.push(`Ahead of remote: ${metadata.aheadCount}`);
@@ -619,7 +619,9 @@ function activate(context) {
         } else {
             const flags = [p.pinned ? 'projectPinned' : 'project'];
             if (metadata && metadata.isGitRepo) flags.push('git');
-            if (repoFullName) flags.push('gh');
+            if (hasGitHub) flags.push('gh');
+            else flags.push('local');
+            if (hasHealthIssue) flags.push('health');
             if (metadata && metadata.isBehind) flags.push('behind');
             if (metadata && metadata.isAhead) flags.push('ahead');
             contextValue = flags.join(':');
@@ -637,7 +639,7 @@ function activate(context) {
         return item;
     }
 
-    function matchesFilter(project, filterText) {
+    function matchesTextFilter(project, filterText) {
         if (!filterText) return true;
         const needle = filterText.toLowerCase();
         const haystack = [
@@ -650,6 +652,16 @@ function activate(context) {
         return haystack.includes(needle);
     }
 
+    const STATUS_PRESET_LABELS = {
+        'behind': 'Behind (↓)',
+        'ahead': 'Ahead (↑)',
+        'dirty': 'Dirty (*)',
+        'github': 'GitHub Only',
+        'local-only': 'Local-Only',
+        'health': 'Git Health Issues',
+        'missing': 'Missing Folders'
+    };
+
     class ProjectDataProvider {
         constructor() {
             this._onDidChangeTreeData = new vscode.EventEmitter();
@@ -661,6 +673,7 @@ function activate(context) {
         }
 
         refresh(triggerBackground = true, forceFetch = false) {
+            updateViewDescription();
             this._onDidChangeTreeData.fire();
             projectDecorationProvider.refresh();
             if (triggerBackground) {
@@ -679,16 +692,24 @@ function activate(context) {
                 let projects = getProjects();
                 if (!projects) return [];
 
-                // Enrich local projects with fast git remote detection & synced metadata
                 let changed = false;
                 for (const p of projects) {
                     if (enrichAndSyncProject(p)) changed = true;
                 }
                 if (changed) saveProjects(projects);
 
-                const filteredProjects = activeFilterText
-                    ? projects.filter(p => matchesFilter(p, activeFilterText))
-                    : projects;
+                const filteredProjects = projects.filter(p => {
+                    if (activeFilterText && !matchesTextFilter(p, activeFilterText)) return false;
+                    if (activeStatusPreset && activeStatusPreset !== 'all') {
+                        const exists = Boolean(p.path && fs.existsSync(p.path));
+                        const status = gitStatusCache.get(normalizePathKey(p.path)) || null;
+                        const hasGitHub = Boolean(p.repoFullName);
+                        if (!matchesStatusPreset(p, activeStatusPreset, { exists, status, hasGitHub })) {
+                            return false;
+                        }
+                    }
+                    return true;
+                });
 
                 const sortedProjects = sortProjects(filteredProjects, {
                     sortOrder: cfg.sortOrder,
@@ -698,10 +719,17 @@ function activate(context) {
 
                 const items = [];
 
-                // Active filter banner item
-                if (activeFilterText) {
+                // Active filter/preset banner item
+                if (activeFilterText || (activeStatusPreset && activeStatusPreset !== 'all')) {
+                    const labels = [];
+                    if (activeStatusPreset && activeStatusPreset !== 'all') {
+                        labels.push(STATUS_PRESET_LABELS[activeStatusPreset] || activeStatusPreset);
+                    }
+                    if (activeFilterText) {
+                        labels.push(`"${activeFilterText}"`);
+                    }
                     const filterItem = new ProjectItem(
-                        `Filter: "${activeFilterText}" (click to clear)`,
+                        `Filtered: ${labels.join(' + ')} (${sortedProjects.length}) — click to clear`,
                         vscode.TreeItemCollapsibleState.None,
                         null,
                         'filter-banner'
@@ -789,6 +817,25 @@ function activate(context) {
 
                 const children = [];
 
+                // Git health warning action
+                if (metadata.healthIssue) {
+                    const fixItem = new ProjectItem(
+                        'Fix Git Ownership Issue (Trust Folder)',
+                        vscode.TreeItemCollapsibleState.None,
+                        element.projectPath,
+                        'health-fix'
+                    );
+                    fixItem.iconPath = new vscode.ThemeIcon('wrench', new vscode.ThemeColor('editorWarning.foreground'));
+                    fixItem.tooltip = metadata.healthMessage;
+                    fixItem.command = {
+                        command: 'project-tracker.fixGitHealth',
+                        title: 'Fix Git Health',
+                        arguments: [element]
+                    };
+                    children.push(fixItem);
+                }
+
+                // GitHub repo info & live Actions / PRs / Issues
                 if (metadata.githubRepo) {
                     const repoItem = new ProjectItem(
                         `GitHub: ${metadata.githubRepo.fullName}`,
@@ -803,9 +850,75 @@ function activate(context) {
                         arguments: [element]
                     };
                     children.push(repoItem);
+
+                    if (cfg.showGitHubLiveInfo) {
+                        const liveInfo = await getRepoLiveInfoCached(metadata.githubRepo.fullName, false);
+                        if (liveInfo) {
+                            if (liveInfo.repo) {
+                                repoItem.description = `${liveInfo.repo.private ? '🔒 Private' : '🌐 Public'}${liveInfo.repo.stars > 0 ? ` • ★ ${liveInfo.repo.stars}` : ''}`;
+                            }
+
+                            if (liveInfo.latestRun) {
+                                const run = liveInfo.latestRun;
+                                const stateLabel = run.status === 'completed' ? (run.conclusion || 'completed') : run.status;
+                                let ciIcon = 'play-circle';
+                                let ciColor;
+                                if (run.conclusion === 'success') {
+                                    ciIcon = 'pass-filled';
+                                    ciColor = new vscode.ThemeColor('charts.green');
+                                } else if (run.conclusion === 'failure' || run.conclusion === 'cancelled') {
+                                    ciIcon = 'error';
+                                    ciColor = new vscode.ThemeColor('errorForeground');
+                                } else if (run.status === 'in_progress' || run.status === 'queued') {
+                                    ciIcon = 'sync';
+                                    ciColor = new vscode.ThemeColor('charts.yellow');
+                                }
+
+                                const ciItem = new ProjectItem(
+                                    `Actions: ${stateLabel}`,
+                                    vscode.TreeItemCollapsibleState.None,
+                                    null,
+                                    'gh-ci'
+                                );
+                                ciItem.description = run.name;
+                                ciItem.tooltip = `${run.name} (${run.branch || ''}) — ${stateLabel}\nClick to open on GitHub`;
+                                ciItem.iconPath = new vscode.ThemeIcon(ciIcon, ciColor);
+                                ciItem.command = {
+                                    command: 'vscode.open',
+                                    title: 'Open Workflow Run',
+                                    arguments: [vscode.Uri.parse(run.htmlUrl)]
+                                };
+                                children.push(ciItem);
+                            }
+
+                            if (liveInfo.pullRequests.length > 0) {
+                                const prNode = new ProjectItem(
+                                    `Pull Requests (${liveInfo.pullRequests.length})`,
+                                    vscode.TreeItemCollapsibleState.Collapsed,
+                                    null,
+                                    'gh-pr-list'
+                                );
+                                prNode.iconPath = new vscode.ThemeIcon('git-pull-request', new vscode.ThemeColor('charts.purple'));
+                                prNode.pullRequests = liveInfo.pullRequests;
+                                children.push(prNode);
+                            }
+
+                            if (liveInfo.issues.length > 0) {
+                                const issueNode = new ProjectItem(
+                                    `Issues (${liveInfo.issues.length})`,
+                                    vscode.TreeItemCollapsibleState.Collapsed,
+                                    null,
+                                    'gh-issue-list'
+                                );
+                                issueNode.iconPath = new vscode.ThemeIcon('issues', new vscode.ThemeColor('charts.green'));
+                                issueNode.issues = liveInfo.issues;
+                                children.push(issueNode);
+                            }
+                        }
+                    }
                 }
 
-                if (metadata.isGitRepo) {
+                if (metadata.isGitRepo && !metadata.healthIssue) {
                     if (metadata.branch) {
                         const statusParts = [];
                         if (metadata.isDirty) statusParts.push(`${metadata.gitDiffCount} changed`);
@@ -846,6 +959,19 @@ function activate(context) {
                     }
                 }
 
+                // Runnable scripts from package.json / Makefile / pyproject.toml
+                if (metadata.scripts && metadata.scripts.length > 0) {
+                    const scriptsNode = new ProjectItem(
+                        `Scripts (${metadata.scripts.length})`,
+                        vscode.TreeItemCollapsibleState.Collapsed,
+                        element.projectPath,
+                        'script-list'
+                    );
+                    scriptsNode.iconPath = new vscode.ThemeIcon('play', new vscode.ThemeColor('charts.green'));
+                    scriptsNode.scripts = metadata.scripts;
+                    children.push(scriptsNode);
+                }
+
                 if (metadata.tech.length > 0) {
                     const techItem = new ProjectItem(
                         `Tech: ${metadata.tech.join(', ')}`,
@@ -871,6 +997,51 @@ function activate(context) {
                     }
                 }
                 return children;
+            }
+
+            if (element.type === 'gh-pr-list') {
+                return (element.pullRequests || []).map(pr => {
+                    const item = new ProjectItem(`#${pr.number} ${pr.title}`, vscode.TreeItemCollapsibleState.None, null, 'gh-pr');
+                    item.description = pr.author ? `@${pr.author}` : '';
+                    item.tooltip = `PR #${pr.number}: ${pr.title}\nClick to open on GitHub`;
+                    item.iconPath = new vscode.ThemeIcon('git-pull-request');
+                    item.command = {
+                        command: 'vscode.open',
+                        title: 'Open Pull Request',
+                        arguments: [vscode.Uri.parse(pr.htmlUrl)]
+                    };
+                    return item;
+                });
+            }
+
+            if (element.type === 'gh-issue-list') {
+                return (element.issues || []).map(issue => {
+                    const item = new ProjectItem(`#${issue.number} ${issue.title}`, vscode.TreeItemCollapsibleState.None, null, 'gh-issue');
+                    item.description = issue.author ? `@${issue.author}` : '';
+                    item.tooltip = `Issue #${issue.number}: ${issue.title}\nClick to open on GitHub`;
+                    item.iconPath = new vscode.ThemeIcon('issues');
+                    item.command = {
+                        command: 'vscode.open',
+                        title: 'Open Issue',
+                        arguments: [vscode.Uri.parse(issue.htmlUrl)]
+                    };
+                    return item;
+                });
+            }
+
+            if (element.type === 'script-list') {
+                return (element.scripts || []).map(script => {
+                    const item = new ProjectItem(script.name, vscode.TreeItemCollapsibleState.None, element.projectPath, 'project-script');
+                    item.description = script.detail;
+                    item.tooltip = `Run "${script.command}" in ${element.projectPath}\nSource: ${script.source}`;
+                    item.iconPath = new vscode.ThemeIcon('terminal');
+                    item.command = {
+                        command: 'project-tracker.runProjectScript',
+                        title: 'Run Script',
+                        arguments: [element.projectPath, script]
+                    };
+                    return item;
+                });
             }
 
             if (element.type === 'section' && element.label === 'Available on GitHub') {
@@ -991,19 +1162,36 @@ function activate(context) {
 
     function updateViewDescription() {
         const cfg = getConfig();
+        const projects = getProjects() || [];
+        const summary = computeProjectSummary(projects, {
+            existsFn: fs.existsSync,
+            statusMap: gitStatusCache
+        });
+
         const sortLabels = {
             'alphabetical-asc': 'A–Z',
             'alphabetical-desc': 'Z–A',
             'recent': 'Recent',
             'git-status': 'Git Status'
         };
-        const parts = [sortLabels[cfg.sortOrder] || 'A–Z'];
+
+        const parts = [`${summary.total}`];
+        if (summary.behind > 0) parts.push(`↓${summary.behind}`);
+        if (summary.ahead > 0) parts.push(`↑${summary.ahead}`);
+        if (summary.dirty > 0) parts.push(`*${summary.dirty}`);
+        if (summary.healthIssues > 0) parts.push(`⚠${summary.healthIssues}`);
+        parts.push(sortLabels[cfg.sortOrder] || 'A–Z');
+
         if (cfg.groupBy && cfg.groupBy !== 'none') {
             parts.push(`by ${cfg.groupBy}`);
         }
-        if (activeFilterText) {
-            parts.push(`filter: ${activeFilterText}`);
+        if (activeStatusPreset && activeStatusPreset !== 'all') {
+            parts.push(STATUS_PRESET_LABELS[activeStatusPreset] || activeStatusPreset);
         }
+        if (activeFilterText) {
+            parts.push(`"${activeFilterText}"`);
+        }
+
         treeView.description = parts.join(' • ');
     }
     updateViewDescription();
@@ -1110,10 +1298,10 @@ function activate(context) {
                     clearTimeout(scanDebounceTimer);
                     scanDebounceTimer = setTimeout(() => scanWatchedFolders(true), 1500);
                 });
-                watcher.on('error', () => { /* ignore watcher errors */ });
+                watcher.on('error', () => { /* ignore */ });
                 folderWatchers.push(watcher);
             } catch {
-                // Ignore unwatcheable folder
+                // Ignore unwatchable folder
             }
         }
     }
@@ -1139,7 +1327,6 @@ function activate(context) {
             const req = JSON.parse(raw);
             if (!req || !req.path || req.id === lastHandledRequestId) return;
 
-            // Only process fresh requests (< 15 seconds old)
             const ageMs = Date.now() - new Date(req.requestedAt || 0).getTime();
             try { fs.unlinkSync(openRequestPath); } catch { /* ignore */ }
             if (Number.isNaN(ageMs) || ageMs > 15000) return;
@@ -1152,7 +1339,7 @@ function activate(context) {
                 vscode.commands.executeCommand('vscode.openFolder', vscode.Uri.file(req.path), newWindow);
             }
         } catch {
-            // File might still be written; ignore transient parse errors
+            // Ignore transient parse errors
         }
     }
 
@@ -1199,6 +1386,7 @@ function activate(context) {
 
     context.subscriptions.push(vscode.commands.registerCommand('project-tracker.refreshList', () => {
         githubReposCache = { repos: null, timestamp: 0 };
+        githubLiveInfoCache.clear();
         for (const [key, entry] of gitStatusCache.entries()) {
             if (entry) {
                 entry.fetchTimestamp = 0;
@@ -1208,7 +1396,7 @@ function activate(context) {
         metadataCache.clear();
         scanWatchedFolders(true);
         projectDataProvider.refresh(true, true);
-        vscode.window.setStatusBarMessage('Project Tracker: Refreshing projects and Git status...', 3000);
+        vscode.window.setStatusBarMessage('Project Tracker: Refreshing projects, Git status, and GitHub info...', 3000);
     }));
 
     function openFolder(projectPath, forceNewWindow) {
@@ -1248,6 +1436,16 @@ function activate(context) {
         terminal.show();
     }));
 
+    context.subscriptions.push(vscode.commands.registerCommand('project-tracker.runProjectScript', (projectPath, script) => {
+        if (!projectPath || !script || !fs.existsSync(projectPath)) return;
+        const terminal = vscode.window.createTerminal({
+            name: `${path.basename(projectPath)}: ${script.name}`,
+            cwd: projectPath
+        });
+        terminal.show();
+        terminal.sendText(script.command);
+    }));
+
     context.subscriptions.push(vscode.commands.registerCommand('project-tracker.revealInExplorer', (item) => {
         const targetPath = typeof item === 'string' ? item : (item && item.projectPath);
         if (!targetPath || !fs.existsSync(targetPath)) return;
@@ -1271,41 +1469,492 @@ function activate(context) {
         }
     }));
 
+    // GitHub Quick Actions (inline $(github) button on GitHub-linked folders)
+    context.subscriptions.push(vscode.commands.registerCommand('project-tracker.githubQuickActions', async (item) => {
+        if (!item || !item.projectPath) return;
+        const projectPath = item.projectPath;
+        const remoteInfo = getProjectGitRemotesSync(projectPath);
+        const repoFullName = item.repoFullName || (remoteInfo.githubRepo && remoteInfo.githubRepo.fullName);
+        const webUrl = item.remoteUrl || (remoteInfo.githubRepo && remoteInfo.githubRepo.webUrl) || (repoFullName ? `https://github.com/${repoFullName}` : null);
+        const status = gitStatusCache.get(normalizePathKey(projectPath));
+
+        const actions = [];
+        if (status && status.isBehind) {
+            actions.push({
+                label: `$(cloud-download) Pull Updates (Behind by ${status.behindCount})`,
+                action: 'pull'
+            });
+        }
+        if (status && status.isAhead) {
+            actions.push({
+                label: `$(cloud-upload) Push Commits (Ahead by ${status.aheadCount})`,
+                action: 'push'
+            });
+        }
+        actions.push(
+            { label: '$(sync) Fetch & Check GitHub Status', description: 'Refresh remote status now', action: 'fetch' },
+            { label: '$(cloud-download) Pull Updates', description: 'git pull', action: 'pull' },
+            { label: '$(cloud-upload) Push Commits', description: 'git push', action: 'push' },
+            { label: '$(arrow-swap) Sync (Pull & Push)', description: 'git pull && git push', action: 'sync' }
+        );
+        if (webUrl) {
+            actions.push(
+                { label: '$(github) Open Repository on GitHub', description: repoFullName || webUrl, action: 'open-repo' },
+                { label: '$(git-pull-request) Open Pull Requests', description: `${webUrl}/pulls`, action: 'open-prs' },
+                { label: '$(issues) Open Issues', description: `${webUrl}/issues`, action: 'open-issues' },
+                { label: '$(play-circle) Open GitHub Actions', description: `${webUrl}/actions`, action: 'open-actions' },
+                { label: '$(clippy) Copy GitHub URL', description: webUrl, action: 'copy-url' }
+            );
+        }
+
+        const picked = await vscode.window.showQuickPick(actions, {
+            placeHolder: `GitHub Actions — ${repoFullName || path.basename(projectPath)}`
+        });
+        if (!picked) return;
+
+        switch (picked.action) {
+            case 'fetch':
+                await vscode.window.withProgress({
+                    location: vscode.ProgressLocation.Notification,
+                    title: `Checking updates for ${repoFullName || path.basename(projectPath)}...`
+                }, async () => {
+                    invalidateSingleProject(projectPath);
+                    if (repoFullName) githubLiveInfoCache.delete(repoFullName.toLowerCase());
+                    const meta = await refreshProjectMetadata(projectPath, true);
+                    updateViewDescription();
+                    projectDataProvider.fireOnly();
+                    if (meta && meta.isBehind) {
+                        const doPull = await vscode.window.showInformationMessage(
+                            `${path.basename(projectPath)} is behind remote by ${meta.behindCount} commit(s). Pull now?`,
+                            'Pull Now',
+                            'Later'
+                        );
+                        if (doPull === 'Pull Now') {
+                            vscode.commands.executeCommand('project-tracker.pullProject', item);
+                        }
+                    } else {
+                        vscode.window.showInformationMessage(`${path.basename(projectPath)} is up to date with remote.`);
+                    }
+                });
+                break;
+            case 'pull':
+                vscode.commands.executeCommand('project-tracker.pullProject', item);
+                break;
+            case 'push':
+                vscode.commands.executeCommand('project-tracker.pushProject', item);
+                break;
+            case 'sync':
+                vscode.commands.executeCommand('project-tracker.syncProject', item);
+                break;
+            case 'open-repo':
+                vscode.env.openExternal(vscode.Uri.parse(webUrl));
+                break;
+            case 'open-prs':
+                vscode.env.openExternal(vscode.Uri.parse(`${webUrl}/pulls`));
+                break;
+            case 'open-issues':
+                vscode.env.openExternal(vscode.Uri.parse(`${webUrl}/issues`));
+                break;
+            case 'open-actions':
+                vscode.env.openExternal(vscode.Uri.parse(`${webUrl}/actions`));
+                break;
+            case 'copy-url':
+                await vscode.env.clipboard.writeText(webUrl);
+                vscode.window.setStatusBarMessage(`Copied ${webUrl}`, 3000);
+                break;
+        }
+    }));
+
+    // Bulk safe fast-forward pull for all behind repos
+    context.subscriptions.push(vscode.commands.registerCommand('project-tracker.pullAllBehind', async () => {
+        const projects = getProjects() || [];
+        const behindProjects = projects.filter(p => {
+            if (!p || !p.path || !fs.existsSync(p.path)) return false;
+            const status = gitStatusCache.get(normalizePathKey(p.path));
+            return Boolean(status && status.isBehind && !status.healthIssue);
+        });
+
+        if (behindProjects.length === 0) {
+            const checkNow = await vscode.window.showInformationMessage(
+                'No tracked projects are currently marked behind remote. Fetch all repos to check now?',
+                'Fetch All Now',
+                'Cancel'
+            );
+            if (checkNow === 'Fetch All Now') {
+                vscode.commands.executeCommand('project-tracker.refreshList');
+            }
+            return;
+        }
+
+        const confirm = await vscode.window.showInformationMessage(
+            `Safely pull (fast-forward only) ${behindProjects.length} behind project(s)? Dirty repos with uncommitted changes will be skipped automatically.`,
+            { modal: true },
+            'Update All Behind'
+        );
+        if (confirm !== 'Update All Behind') return;
+
+        let updated = 0;
+        const skippedDirty = [];
+        const failed = [];
+
+        await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: `Updating ${behindProjects.length} behind project(s)...`,
+            cancellable: false
+        }, async (progress) => {
+            let done = 0;
+            await runWithConcurrency(behindProjects, 3, async (p) => {
+                const name = getDisplayName(p);
+                try {
+                    const liveStatus = await checkGitStatus(p.path, { shouldFetch: false });
+                    if (liveStatus.isDirty) {
+                        skippedDirty.push(name);
+                    } else {
+                        await pullFastForward(p.path, 30000);
+                        invalidateSingleProject(p.path);
+                        await refreshProjectMetadata(p.path, false);
+                        updated++;
+                    }
+                } catch (e) {
+                    failed.push(`${name} (${e.message.split('\n')[0]})`);
+                } finally {
+                    done++;
+                    progress.report({
+                        message: `${done}/${behindProjects.length}: ${name}`,
+                        increment: (100 / behindProjects.length)
+                    });
+                }
+            });
+        });
+
+        updateViewDescription();
+        projectDataProvider.fireOnly();
+
+        const parts = [`Updated: ${updated}`];
+        if (skippedDirty.length > 0) parts.push(`Skipped dirty: ${skippedDirty.length} (${skippedDirty.slice(0, 3).join(', ')}${skippedDirty.length > 3 ? '...' : ''})`);
+        if (failed.length > 0) parts.push(`Failed: ${failed.length}`);
+
+        if (failed.length > 0) {
+            vscode.window.showWarningMessage(`Bulk Update — ${parts.join(' • ')}`);
+        } else {
+            vscode.window.showInformationMessage(`Bulk Update — ${parts.join(' • ')}`);
+        }
+    }));
+
+    // Built-in Duplicate Repo Scanner & Cleaner
+    context.subscriptions.push(vscode.commands.registerCommand('project-tracker.findDuplicateRepos', async () => {
+        const projects = getProjects() || [];
+        const watched = getConfig().watchedFolders || [];
+
+        const candidatePaths = [];
+        for (const p of projects) {
+            if (p && p.path && fs.existsSync(p.path)) candidatePaths.push(p.path);
+        }
+
+        // Also scan subfolders of watched folders & sibling *.worktrees directories
+        const parentDirsToCheck = new Set(watched.filter(w => w && fs.existsSync(w)));
+        for (const p of projects) {
+            if (p && p.path && fs.existsSync(p.path)) {
+                const wtSibling = `${p.path}.worktrees`;
+                if (fs.existsSync(wtSibling)) parentDirsToCheck.add(wtSibling);
+            }
+        }
+        for (const dir of parentDirsToCheck) {
+            try {
+                const entries = fs.readdirSync(dir, { withFileTypes: true });
+                for (const d of entries) {
+                    if (!d.isDirectory() || d.name.startsWith('.')) continue;
+                    const sub = path.join(dir, d.name);
+                    candidatePaths.push(sub);
+                    if (d.name.endsWith('.worktrees')) {
+                        try {
+                            for (const wt of fs.readdirSync(sub, { withFileTypes: true })) {
+                                if (wt.isDirectory()) candidatePaths.push(path.join(sub, wt.name));
+                            }
+                        } catch { /* ignore */ }
+                    }
+                }
+            } catch { /* ignore */ }
+        }
+
+        const duplicates = await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: 'Scanning tracked & watched folders for duplicate GitHub repos...'
+        }, () => findDuplicateRepos(candidatePaths));
+
+        if (duplicates.length === 0) {
+            vscode.window.showInformationMessage('No duplicate GitHub repositories found across your tracked and watched folders!');
+            return;
+        }
+
+        const pickItems = [];
+        for (const group of duplicates) {
+            pickItems.push({
+                label: `${group.repoFullName} (${group.folders.length} copies${group.sameCommit ? ' — SAME COMMIT' : ''})`,
+                kind: vscode.QuickPickItemKind.Separator
+            });
+            group.folders.forEach((f, idx) => {
+                const roleTag = group.sameCommit
+                    ? 'SAME VERSION'
+                    : (idx === 0 ? 'LATEST' : (f.isAncestorOfLatest ? 'OLDER (Merged)' : 'OLDER (Diverged)'));
+                const wtTag = f.isWorktree ? ' [Worktree]' : '';
+                const dirtyTag = f.isDirty ? ` • *${f.dirtyCount} dirty` : ' • clean';
+                const stashTag = f.stashCount > 0 ? ` • ${f.stashCount} stash` : '';
+                pickItems.push({
+                    label: `${idx === 0 ? '$(star-full)' : '$(copy)'} ${f.folder}${wtTag}  [${roleTag}]`,
+                    description: `${f.branch} • ${f.shortHash} (${f.commitCount} commits, ${f.date || 'n/a'})${dirtyTag}${stashTag}`,
+                    detail: f.path,
+                    folderInfo: f,
+                    group
+                });
+            });
+        }
+
+        const selected = await vscode.window.showQuickPick(pickItems, {
+            placeHolder: `Found ${duplicates.length} duplicated GitHub repo(s) — select a copy to manage`,
+            matchOnDescription: true,
+            matchOnDetail: true
+        });
+        if (!selected || !selected.folderInfo) return;
+
+        const target = selected.folderInfo;
+        const actionChoices = [
+            { label: '$(folder-opened) Reveal in File Explorer', action: 'reveal' },
+            { label: '$(empty-window) Open in New Window', action: 'open' },
+            {
+                label: target.isWorktree
+                    ? '$(trash) Remove Git Worktree'
+                    : '$(trash) Delete Folder & Untrack',
+                description: target.isDirty ? 'WARNING: Has uncommitted changes!' : 'Permanent removal',
+                action: 'delete'
+            }
+        ];
+
+        const chosenAction = await vscode.window.showQuickPick(actionChoices, {
+            placeHolder: `Action for ${target.path}`
+        });
+        if (!chosenAction) return;
+
+        if (chosenAction.action === 'reveal') {
+            vscode.commands.executeCommand('revealFileInOS', vscode.Uri.file(target.path));
+        } else if (chosenAction.action === 'open') {
+            openFolder(target.path, true);
+        } else if (chosenAction.action === 'delete') {
+            const warn = target.isDirty
+                ? `WARNING: "${target.folder}" has ${target.dirtyCount} uncommitted change(s)! Permanently delete ${target.path}?`
+                : `Permanently ${target.isWorktree ? 'remove Git worktree' : 'delete folder'} "${target.path}"?`;
+            const confirm = await vscode.window.showWarningMessage(warn, { modal: true }, 'Delete Permanently');
+            if (confirm !== 'Delete Permanently') return;
+
+            try {
+                if (target.isWorktree && target.mainWorktreePath) {
+                    const wtArgs = ['worktree', 'remove'];
+                    if (target.isDirty) wtArgs.push('--force');
+                    wtArgs.push(target.path);
+                    await runGit(wtArgs, target.mainWorktreePath, 15000);
+                } else {
+                    fs.rmSync(target.path, { recursive: true, force: true });
+                }
+
+                // Remove from tracked projects if tracked
+                let currentProjects = getProjects() || [];
+                const targetKey = normalizePathKey(target.path);
+                currentProjects = currentProjects.filter(p => normalizePathKey(p.path) !== targetKey);
+                invalidateSingleProject(target.path);
+                saveProjects(currentProjects);
+                projectDataProvider.refresh(false);
+                vscode.window.showInformationMessage(`Removed duplicate copy: ${target.path}`);
+            } catch (e) {
+                vscode.window.showErrorMessage(`Failed to remove duplicate: ${e.message}`);
+            }
+        }
+    }));
+
+    // Fix Git health (e.g., Windows dubious ownership)
+    context.subscriptions.push(vscode.commands.registerCommand('project-tracker.fixGitHealth', async (item) => {
+        const projectPath = item && item.projectPath;
+        if (!projectPath || !fs.existsSync(projectPath)) return;
+
+        const confirm = await vscode.window.showWarningMessage(
+            `Trust "${projectPath}" in your global Git config (git config --global --add safe.directory)?`,
+            { modal: true },
+            'Trust Repository'
+        );
+        if (confirm !== 'Trust Repository') return;
+
+        try {
+            await trustRepository(projectPath);
+            invalidateSingleProject(projectPath);
+            await refreshProjectMetadata(projectPath, true);
+            updateViewDescription();
+            projectDataProvider.fireOnly();
+            vscode.window.showInformationMessage(`Trusted repository: ${path.basename(projectPath)}`);
+        } catch (e) {
+            vscode.window.showErrorMessage(`Failed to trust repository: ${e.message}`);
+        }
+    }));
+
+    // Publish local-only folder to GitHub
+    context.subscriptions.push(vscode.commands.registerCommand('project-tracker.publishToGitHub', async (item) => {
+        const projectPath = item && item.projectPath;
+        if (!projectPath || !fs.existsSync(projectPath)) return;
+
+        const session = await getGitHubSession(false);
+        if (!session) return;
+
+        const defaultName = path.basename(projectPath).replace(/\s+/g, '-').replace(/[^a-zA-Z0-9._-]/g, '');
+        const repoName = await vscode.window.showInputBox({
+            prompt: 'New GitHub repository name',
+            value: defaultName,
+            validateInput: (val) => {
+                const t = (val || '').trim();
+                if (!t) return 'Repository name is required';
+                if (!/^[a-zA-Z0-9._-]+$/.test(t)) return 'Use only letters, numbers, hyphens, underscores, or dots';
+                return null;
+            }
+        });
+        if (!repoName) return;
+
+        const description = await vscode.window.showInputBox({
+            prompt: 'Repository description (optional)',
+            placeHolder: 'Short description...'
+        });
+        if (description === undefined) return;
+
+        const visibilityPick = await vscode.window.showQuickPick(
+            [
+                { label: '$(lock) Private Repository', isPrivate: true },
+                { label: '$(globe) Public Repository', isPrivate: false }
+            ],
+            { placeHolder: `Choose visibility for ${repoName.trim()}` }
+        );
+        if (!visibilityPick) return;
+
+        await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: `Publishing ${repoName.trim()} to GitHub...`,
+            cancellable: false
+        }, async () => {
+            try {
+                // 1. Initialize git if needed
+                const remoteInfo = getProjectGitRemotesSync(projectPath);
+                if (!remoteInfo.isGitRepo) {
+                    await runGit(['init'], projectPath, 10000);
+                }
+
+                // 2. Ensure at least one commit exists
+                let hasCommits = true;
+                try {
+                    await runGit(['rev-parse', '--verify', 'HEAD'], projectPath, 5000);
+                } catch {
+                    hasCommits = false;
+                }
+
+                if (!hasCommits) {
+                    await runGit(['add', '-A'], projectPath, 15000);
+                    await runGit(['commit', '-m', 'Initial commit'], projectPath, 15000);
+                }
+
+                // 3. Create GitHub repository via REST API
+                const created = await createGitHubRepo(session.accessToken, {
+                    name: repoName.trim(),
+                    description: description.trim(),
+                    isPrivate: visibilityPick.isPrivate
+                });
+                if (!created.ok) {
+                    throw new Error(created.error);
+                }
+
+                // 4. Add/update origin remote & push
+                const hasOrigin = remoteInfo.remotes.some(r => r.name === 'origin');
+                if (hasOrigin) {
+                    await runGit(['remote', 'set-url', 'origin', created.repo.cloneUrl], projectPath, 5000);
+                } else {
+                    await runGit(['remote', 'add', 'origin', created.repo.cloneUrl], projectPath, 5000);
+                }
+                await runGit(['push', '-u', 'origin', 'HEAD'], projectPath, 60000);
+
+                // 5. Update stored project metadata & refresh dual icon
+                let projects = getProjects() || [];
+                const key = normalizePathKey(projectPath);
+                const idx = projects.findIndex(p => normalizePathKey(p.path) === key);
+                if (idx !== -1) {
+                    projects[idx].repoFullName = created.repo.fullName;
+                    projects[idx].remoteUrl = created.repo.htmlUrl;
+                    saveProjects(projects);
+                    await persistProjectToSyncedMetadata(projects[idx]);
+                }
+
+                githubReposCache = { repos: null, timestamp: 0 };
+                invalidateSingleProject(projectPath);
+                await refreshProjectMetadata(projectPath, false);
+                projectDataProvider.refresh(false);
+
+                const openChoice = await vscode.window.showInformationMessage(
+                    `Published ${created.repo.fullName} to GitHub!`,
+                    'Open on GitHub',
+                    'Close'
+                );
+                if (openChoice === 'Open on GitHub') {
+                    vscode.env.openExternal(vscode.Uri.parse(created.repo.htmlUrl));
+                }
+            } catch (e) {
+                vscode.window.showErrorMessage(`Failed to publish to GitHub: ${e.message}`);
+            }
+        });
+    }));
+
+    // Status Filter Presets + Text Filter
+    context.subscriptions.push(vscode.commands.registerCommand('project-tracker.filterByStatus', async () => {
+        const projects = getProjects() || [];
+        const summary = computeProjectSummary(projects, {
+            existsFn: fs.existsSync,
+            statusMap: gitStatusCache
+        });
+
+        const items = [
+            { label: `$(list-flat) All Projects (${summary.total})`, description: activeStatusPreset === 'all' && !activeFilterText ? 'Current' : '', preset: 'all' },
+            { label: `$(cloud-download) Needs Update — Behind Remote (${summary.behind})`, description: activeStatusPreset === 'behind' ? 'Current' : '', preset: 'behind' },
+            { label: `$(cloud-upload) Unpushed — Ahead of Remote (${summary.ahead})`, description: activeStatusPreset === 'ahead' ? 'Current' : '', preset: 'ahead' },
+            { label: `$(diff) Uncommitted Changes — Dirty (${summary.dirty})`, description: activeStatusPreset === 'dirty' ? 'Current' : '', preset: 'dirty' },
+            { label: `$(github) GitHub-Linked Projects (${summary.github})`, description: activeStatusPreset === 'github' ? 'Current' : '', preset: 'github' },
+            { label: `$(folder) Local-Only Projects (No GitHub) (${summary.localOnly})`, description: activeStatusPreset === 'local-only' ? 'Current' : '', preset: 'local-only' },
+            { label: `$(warning) Git Health Issues (${summary.healthIssues})`, description: activeStatusPreset === 'health' ? 'Current' : '', preset: 'health' },
+            { label: `$(error) Missing Folders (${summary.missing})`, description: activeStatusPreset === 'missing' ? 'Current' : '', preset: 'missing' },
+            { label: '$(search) Filter by Text (Name / Alias / Repo / Tag)...', description: activeFilterText ? `Current: "${activeFilterText}"` : '', preset: '__text__' }
+        ];
+
+        const picked = await vscode.window.showQuickPick(items, {
+            placeHolder: 'Filter Sidebar Projects by Status or Text'
+        });
+        if (!picked) return;
+
+        if (picked.preset === '__text__') {
+            vscode.commands.executeCommand('project-tracker.filterProjects');
+            return;
+        }
+
+        if (picked.preset === 'all') {
+            activeStatusPreset = 'all';
+            activeFilterText = '';
+        } else {
+            activeStatusPreset = picked.preset;
+        }
+        updateViewDescription();
+        projectDataProvider.refresh(false);
+    }));
+
     context.subscriptions.push(vscode.commands.registerCommand('project-tracker.changeSortOrder', async () => {
         const cfg = vscode.workspace.getConfiguration('project-tracker');
         const currentSort = cfg.get('sortOrder', 'alphabetical-asc');
         const currentPinnedFirst = cfg.get('pinnedFirst', true);
 
         const options = [
-            {
-                label: '$(sort-precedence) Alphabetical (A–Z)',
-                description: currentSort === 'alphabetical-asc' ? 'Current' : '',
-                action: 'sort',
-                value: 'alphabetical-asc'
-            },
-            {
-                label: '$(list-ordered) Alphabetical (Z–A)',
-                description: currentSort === 'alphabetical-desc' ? 'Current' : '',
-                action: 'sort',
-                value: 'alphabetical-desc'
-            },
-            {
-                label: '$(history) Most Recently Opened',
-                description: currentSort === 'recent' ? 'Current' : '',
-                action: 'sort',
-                value: 'recent'
-            },
-            {
-                label: '$(git-compare) Git Status (Behind / Ahead / Dirty First)',
-                description: currentSort === 'git-status' ? 'Current' : '',
-                action: 'sort',
-                value: 'git-status'
-            },
-            {
-                label: `$(pin) Keep Pinned Projects at Top: ${currentPinnedFirst ? 'ON' : 'OFF'}`,
-                description: 'Click to toggle',
-                action: 'togglePinnedFirst'
-            }
+            { label: '$(sort-precedence) Alphabetical (A–Z)', description: currentSort === 'alphabetical-asc' ? 'Current' : '', action: 'sort', value: 'alphabetical-asc' },
+            { label: '$(list-ordered) Alphabetical (Z–A)', description: currentSort === 'alphabetical-desc' ? 'Current' : '', action: 'sort', value: 'alphabetical-desc' },
+            { label: '$(history) Most Recently Opened', description: currentSort === 'recent' ? 'Current' : '', action: 'sort', value: 'recent' },
+            { label: '$(git-compare) Git Status (Behind / Ahead / Dirty First)', description: currentSort === 'git-status' ? 'Current' : '', action: 'sort', value: 'git-status' },
+            { label: `$(pin) Keep Pinned Projects at Top: ${currentPinnedFirst ? 'ON' : 'OFF'}`, description: 'Click to toggle', action: 'togglePinnedFirst' }
         ];
 
         const selected = await vscode.window.showQuickPick(options, {
@@ -1353,6 +2002,7 @@ function activate(context) {
 
     context.subscriptions.push(vscode.commands.registerCommand('project-tracker.clearFilter', () => {
         activeFilterText = '';
+        activeStatusPreset = 'all';
         updateViewDescription();
         projectDataProvider.refresh(false);
     }));
@@ -1370,6 +2020,7 @@ function activate(context) {
                 await runGit(['pull'], projectPath, 30000);
                 invalidateSingleProject(projectPath);
                 await refreshProjectMetadata(projectPath, true);
+                updateViewDescription();
                 projectDataProvider.fireOnly();
                 vscode.window.showInformationMessage(`Successfully pulled updates for ${path.basename(projectPath)}.`);
             } catch (e) {
@@ -1391,6 +2042,7 @@ function activate(context) {
                 await runGit(['push'], projectPath, 30000);
                 invalidateSingleProject(projectPath);
                 await refreshProjectMetadata(projectPath, true);
+                updateViewDescription();
                 projectDataProvider.fireOnly();
                 vscode.window.showInformationMessage(`Successfully pushed commits for ${path.basename(projectPath)}.`);
             } catch (e) {
@@ -1413,6 +2065,7 @@ function activate(context) {
                 await runGit(['push'], projectPath, 30000);
                 invalidateSingleProject(projectPath);
                 await refreshProjectMetadata(projectPath, true);
+                updateViewDescription();
                 projectDataProvider.fireOnly();
                 vscode.window.showInformationMessage(`Successfully synced ${path.basename(projectPath)}.`);
             } catch (e) {
@@ -1445,7 +2098,6 @@ function activate(context) {
         }, async () => {
             try {
                 if (isRemote && shortName) {
-                    // Check if local branch already exists to avoid detached HEAD
                     let localExists = false;
                     try {
                         await runGit(['show-ref', '--verify', '--quiet', `refs/heads/${shortName}`], projectPath, 5000);
@@ -1465,6 +2117,7 @@ function activate(context) {
 
                 invalidateSingleProject(projectPath);
                 await refreshProjectMetadata(projectPath, false);
+                updateViewDescription();
                 projectDataProvider.fireOnly();
                 vscode.window.showInformationMessage(`Switched to branch: ${shortName || branchName}`);
             } catch (e) {
@@ -1562,6 +2215,7 @@ function activate(context) {
         });
     }));
 
+    // Multi-select Batch Clone from GitHub (also works for single repo!)
     context.subscriptions.push(vscode.commands.registerCommand('project-tracker.cloneFromGitHub', async () => {
         const session = await getGitHubSession(false);
         if (!session) return;
@@ -1591,21 +2245,95 @@ function activate(context) {
                 repo: r
             })),
             {
-                placeHolder: `Search ${externalRepos.length} uninstalled GitHub repositories to clone...`,
+                canPickMany: true,
+                placeHolder: `Select 1 or more of ${externalRepos.length} uninstalled GitHub repo(s) to clone...`,
                 matchOnDescription: true,
                 matchOnDetail: true
             }
         );
 
-        if (picked) {
-            vscode.commands.executeCommand('project-tracker.cloneRepository', picked.repo);
+        if (!picked || picked.length === 0) return;
+
+        // If a single repo was selected, run the standard clone flow (allows custom folder name)
+        if (picked.length === 1) {
+            vscode.commands.executeCommand('project-tracker.cloneRepository', picked[0].repo);
+            return;
         }
+
+        // Batch clone multiple selected repositories into one parent directory
+        const defaultCloneDir = getDefaultCloneDir(getConfig().defaultCloneDirectory);
+        const dirPick = await vscode.window.showOpenDialog({
+            canSelectFiles: false,
+            canSelectFolders: true,
+            canSelectMany: false,
+            openLabel: `Clone ${picked.length} Repositories Into Folder`,
+            defaultUri: vscode.Uri.file(defaultCloneDir)
+        });
+        if (!dirPick || !dirPick[0]) return;
+
+        const parentPath = dirPick[0].fsPath;
+        let clonedCount = 0;
+        const skipped = [];
+        const failed = [];
+
+        await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: `Batch cloning ${picked.length} repositories...`,
+            cancellable: false
+        }, async (progress) => {
+            let done = 0;
+            const currentProjects = getProjects() || [];
+
+            await runWithConcurrency(picked, 3, async (item) => {
+                const repo = item.repo;
+                const projectPath = path.join(parentPath, repo.name);
+                try {
+                    if (fs.existsSync(projectPath)) {
+                        skipped.push(repo.name);
+                    } else {
+                        await runGit(['clone', repo.url, repo.name], parentPath, 120000);
+                        const entry = {
+                            name: repo.name,
+                            path: projectPath,
+                            lastAccessed: new Date().toISOString(),
+                            pinned: false,
+                            repoFullName: repo.fullName,
+                            remoteUrl: repo.htmlUrl || `https://github.com/${repo.fullName}`
+                        };
+                        enrichAndSyncProject(entry);
+                        const key = normalizePathKey(projectPath);
+                        if (!currentProjects.some(p => normalizePathKey(p.path) === key)) {
+                            currentProjects.unshift(entry);
+                        }
+                        clonedCount++;
+                    }
+                } catch (e) {
+                    failed.push(`${repo.name}: ${e.message.split('\n')[0]}`);
+                } finally {
+                    done++;
+                    progress.report({
+                        message: `${done}/${picked.length}: ${repo.name}`,
+                        increment: (100 / picked.length)
+                    });
+                }
+            });
+
+            saveProjects(currentProjects);
+        });
+
+        projectDataProvider.refresh(true, false);
+
+        const summaryParts = [`Cloned: ${clonedCount}`];
+        if (skipped.length > 0) summaryParts.push(`Skipped existing: ${skipped.length}`);
+        if (failed.length > 0) summaryParts.push(`Failed: ${failed.length}`);
+        vscode.window.showInformationMessage(`Batch Clone — ${summaryParts.join(' • ')}`);
     }));
 
     context.subscriptions.push(vscode.commands.registerCommand('project-tracker.signInGitHub', async () => {
         const session = await getGitHubSession(false);
         if (session) {
             githubReposCache = { repos: null, timestamp: 0 };
+            githubLiveInfoCache.clear();
             vscode.window.showInformationMessage(`Signed in as ${session.account.label}`);
             projectDataProvider.refresh(false);
         }
@@ -1631,11 +2359,11 @@ function activate(context) {
             const tagsStr = Array.isArray(p.tags) && p.tags.length > 0
                 ? ` • ${p.tags.map(t => `#${t}`).join(' ')}`
                 : '';
-            const repoStr = p.repoFullName ? ` (${p.repoFullName})` : '';
+            const repoStr = p.repoFullName ? `$(github) ${p.repoFullName}` : '$(folder) Local';
             return {
                 label: `${p.pinned ? '$(pin) ' : ''}${displayName}`,
                 description: `${exists ? '' : '(Missing) '}${p.path}`,
-                detail: `${repoStr}${tagsStr}`.trim() || undefined,
+                detail: `${repoStr}${tagsStr}`,
                 path: p.path,
                 exists
             };
@@ -2007,7 +2735,6 @@ function activate(context) {
             let appliedCount = 0;
             let addedCount = 0;
 
-            // Apply imported repo metadata to existing local projects (even if folder names differ!)
             for (const p of projects) {
                 enrichAndSyncProject(p);
                 if (mergeSyncedRepoMetadata(p, mergedRepoMeta, true)) {
@@ -2015,7 +2742,6 @@ function activate(context) {
                 }
             }
 
-            // Also import any project paths that exist on this machine
             if (Array.isArray(payload.projects)) {
                 for (const imp of payload.projects) {
                     if (!imp || !imp.path || !fs.existsSync(imp.path)) continue;

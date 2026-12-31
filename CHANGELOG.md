@@ -2,6 +2,19 @@
 
 All notable changes to the "antigravity-project-tracker" extension will be documented in this file.
 
+## [1.4.0]
+### Added
+- **Dual Project + GitHub Icons**: Folders linked to a GitHub repository now render a crisp light/dark-aware composite SVG icon showing both the **project/tech icon** (respecting custom icons and colors) and a **GitHub Octocat corner badge** (`project-tracker.showGitHubCornerBadge`), paired with a clickable **`$(github)` GitHub Quick Actions** inline button on every GitHub-linked project row for one-click Fetch, Pull, Push, Sync, Open PRs/Issues/Actions, or Copy URL.
+- **One-Click "Update All Behind" (`project-tracker.pullAllBehind`)**: Toolbar button to safely fast-forward pull (`git pull --ff-only`) every clean repository that is behind remote while automatically skipping dirty repos and reporting a full summary.
+- **Built-In "Find Duplicate GitHub Repos" (`project-tracker.findDuplicateRepos`)**: Scans tracked projects, watched folders, and linked Git worktrees to identify multiple folders pointing to the same `owner/repo`, flags **LATEST**, **SAME VERSION**, **OLDER (Merged)**, or **OLDER (Diverged)**, and lets you safely remove older copies or prune worktrees directly from the IDE.
+- **One-Click Status Filter Presets (`project-tracker.filterByStatus`)**: Filter the sidebar instantly by **Behind (`↓`)**, **Ahead (`↑`)**, **Dirty (`*`)**, **GitHub-Linked**, **Local-Only**, **Git Health Issues**, **Missing Folders**, or text search—with live counts shown in the picker and view header.
+- **Live GitHub Actions, Pull Requests & Issues**: Expanding a GitHub-linked project shows its visibility/stars, latest GitHub Actions CI run status (passing/failing/running), and expandable open Pull Requests and Issues lists (`project-tracker.showGitHubLiveInfo`).
+- **Run Project Scripts Without Switching Windows**: Automatically discovers runnable scripts from `package.json`, `Makefile`, and `pyproject.toml` under a collapsible **Scripts** node; click any script to launch it in an integrated terminal at that project folder.
+- **Publish Local Folder to GitHub (`project-tracker.publishToGitHub`)**: Right-click any local-only folder to initialize Git (if needed), create an initial commit, create a public or private repository via GitHub API, push `origin`, and immediately link the dual GitHub icon.
+- **Git Health / `safe.directory` Auto-Fix (`project-tracker.fixGitHealth`)**: Detects Windows SID `dubious ownership` Git errors, displays a warning indicator and inline wrench button, and fixes it in one click (`git config --global --add safe.directory`).
+- **Multi-Select Batch Clone from GitHub**: Select multiple uninstalled GitHub repositories in **Search / Batch Clone from GitHub** to clone them all into a chosen parent directory in one go.
+- **Live Summary Header**: Sidebar header description displays compact live counts (e.g. `68 • ↓3 • ↑1 • *4 • A–Z`).
+
 ## [1.3.0]
 ### Added
 - **Alphabetical & Flexible Sorting**: Sort projects by **Alphabetical (A–Z)** (new default), **Alphabetical (Z–A)**, **Most Recently Opened**, or **Git Status (Behind / Ahead / Dirty First)** via the sidebar toolbar (`Change Sort Order`) or `project-tracker.sortOrder`, plus a toggle to keep pinned projects at the top.

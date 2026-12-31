@@ -1,8 +1,8 @@
 {
   "name": "project-tracker",
   "displayName": "Project Tracker",
-  "description": "Automatically track projects with alphabetical sorting, GitHub remote matching across machines, advanced Git status, tags, aliases, and MCP integration.",
-  "version": "1.3.0",
+  "description": "Track projects across machines with dual Project + GitHub icons, alphabetical sorting, remote URL matching, bulk updates, duplicate detection, live GitHub Actions/PRs/Issues, script runner, and MCP integration.",
+  "version": "1.4.0",
   "publisher": "skdsam",
   "icon": "assets/icon.png",
   "engines": {
@@ -23,7 +23,9 @@
     "onView:projectList",
     "onCommand:project-tracker.searchProjects",
     "onCommand:project-tracker.openProject",
-    "onCommand:project-tracker.cloneFromGitHub"
+    "onCommand:project-tracker.cloneFromGitHub",
+    "onCommand:project-tracker.pullAllBehind",
+    "onCommand:project-tracker.findDuplicateRepos"
   ],
   "main": "./extension.js",
   "extensionKind": [
@@ -72,6 +74,16 @@
           ],
           "default": "none",
           "description": "Optionally group projects in the sidebar."
+        },
+        "project-tracker.showGitHubCornerBadge": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a dual composite icon (project icon + GitHub Octocat corner badge) on folders linked to a GitHub repository."
+        },
+        "project-tracker.showGitHubLiveInfo": {
+          "type": "boolean",
+          "default": true,
+          "description": "Fetch live GitHub Actions status, open Pull Requests, and open Issues when expanding a GitHub-linked project."
         },
         "project-tracker.openInNewWindow": {
           "type": "boolean",
@@ -153,6 +165,12 @@
         "icon": "$(terminal)"
       },
       {
+        "command": "project-tracker.runProjectScript",
+        "title": "Run Project Script",
+        "category": "Project Tracker",
+        "icon": "$(play)"
+      },
+      {
         "command": "project-tracker.revealInExplorer",
         "title": "Reveal in File Explorer",
         "category": "Project Tracker",
@@ -165,14 +183,50 @@
         "icon": "$(github)"
       },
       {
+        "command": "project-tracker.githubQuickActions",
+        "title": "GitHub Actions & Sync",
+        "category": "Project Tracker",
+        "icon": "$(github)"
+      },
+      {
+        "command": "project-tracker.publishToGitHub",
+        "title": "Publish Folder to GitHub",
+        "category": "Project Tracker",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "project-tracker.pullAllBehind",
+        "title": "Update All Behind Projects",
+        "category": "Project Tracker",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "project-tracker.findDuplicateRepos",
+        "title": "Find Duplicate GitHub Repos",
+        "category": "Project Tracker",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "project-tracker.fixGitHealth",
+        "title": "Fix Git Health (Trust Folder)",
+        "category": "Project Tracker",
+        "icon": "$(wrench)"
+      },
+      {
         "command": "project-tracker.searchProjects",
         "title": "Search Projects",
         "category": "Project Tracker",
         "icon": "$(search)"
       },
       {
+        "command": "project-tracker.filterByStatus",
+        "title": "Filter by Status / Text",
+        "category": "Project Tracker",
+        "icon": "$(filter)"
+      },
+      {
         "command": "project-tracker.filterProjects",
-        "title": "Filter Sidebar Projects",
+        "title": "Filter Sidebar by Text",
         "category": "Project Tracker",
         "icon": "$(filter)"
       },
@@ -304,7 +358,7 @@
       },
       {
         "command": "project-tracker.cloneFromGitHub",
-        "title": "Search & Clone from GitHub",
+        "title": "Search / Batch Clone from GitHub",
         "category": "Project Tracker",
         "icon": "$(repo-clone)"
       },
@@ -346,17 +400,17 @@
           "when": "view == projectList"
         },
         {
-          "command": "project-tracker.filterProjects",
+          "command": "project-tracker.filterByStatus",
           "group": "navigation@2",
           "when": "view == projectList"
         },
         {
-          "command": "project-tracker.searchProjects",
+          "command": "project-tracker.pullAllBehind",
           "group": "navigation@3",
           "when": "view == projectList"
         },
         {
-          "command": "project-tracker.addProjectFolder",
+          "command": "project-tracker.searchProjects",
           "group": "navigation@4",
           "when": "view == projectList"
         },
@@ -371,23 +425,33 @@
           "when": "view == projectList"
         },
         {
-          "command": "project-tracker.addProjectWorkspace",
+          "command": "project-tracker.addProjectFolder",
           "group": "2_discovery@1",
           "when": "view == projectList"
         },
         {
-          "command": "project-tracker.manageWatchedFolders",
+          "command": "project-tracker.addProjectWorkspace",
           "group": "2_discovery@2",
           "when": "view == projectList"
         },
         {
-          "command": "project-tracker.cloneFromGitHub",
+          "command": "project-tracker.manageWatchedFolders",
           "group": "2_discovery@3",
           "when": "view == projectList"
         },
         {
-          "command": "project-tracker.cleanupMissingProjects",
+          "command": "project-tracker.cloneFromGitHub",
+          "group": "2_discovery@4",
+          "when": "view == projectList"
+        },
+        {
+          "command": "project-tracker.findDuplicateRepos",
           "group": "3_maintenance@1",
+          "when": "view == projectList"
+        },
+        {
+          "command": "project-tracker.cleanupMissingProjects",
+          "group": "3_maintenance@2",
           "when": "view == projectList"
         },
         {
@@ -418,6 +482,11 @@
           "when": "view == projectList && viewItem == githubSection"
         },
         {
+          "command": "project-tracker.fixGitHealth",
+          "group": "inline@0",
+          "when": "view == projectList && viewItem =~ /:health(:|$)/"
+        },
+        {
           "command": "project-tracker.pullProject",
           "group": "inline@1",
           "when": "view == projectList && viewItem =~ /:behind(:|$)/"
@@ -428,13 +497,18 @@
           "when": "view == projectList && viewItem =~ /:ahead(:|$)/"
         },
         {
-          "command": "project-tracker.pinProject",
+          "command": "project-tracker.githubQuickActions",
           "group": "inline@3",
+          "when": "view == projectList && viewItem =~ /:gh(:|$)/"
+        },
+        {
+          "command": "project-tracker.pinProject",
+          "group": "inline@4",
           "when": "view == projectList && viewItem =~ /^project(:|$)/"
         },
         {
           "command": "project-tracker.unpinProject",
-          "group": "inline@3",
+          "group": "inline@4",
           "when": "view == projectList && viewItem =~ /^projectPinned(:|$)/"
         },
         {
@@ -444,7 +518,7 @@
         },
         {
           "command": "project-tracker.removeProject",
-          "group": "inline@4",
+          "group": "inline@5",
           "when": "view == projectList && viewItem =~ /^(project|projectPinned|invalid-project)(:|$)/"
         },
         {
@@ -473,19 +547,34 @@
           "when": "view == projectList && viewItem =~ /:gh(:|$)/"
         },
         {
-          "command": "project-tracker.pullProject",
+          "command": "project-tracker.fixGitHealth",
+          "group": "2_git@0",
+          "when": "view == projectList && viewItem =~ /:health(:|$)/"
+        },
+        {
+          "command": "project-tracker.githubQuickActions",
           "group": "2_git@1",
+          "when": "view == projectList && viewItem =~ /:gh(:|$)/"
+        },
+        {
+          "command": "project-tracker.pullProject",
+          "group": "2_git@2",
           "when": "view == projectList && viewItem =~ /:behind(:|$)/"
         },
         {
           "command": "project-tracker.pushProject",
-          "group": "2_git@2",
+          "group": "2_git@3",
           "when": "view == projectList && viewItem =~ /:ahead(:|$)/"
         },
         {
           "command": "project-tracker.syncProject",
-          "group": "2_git@3",
+          "group": "2_git@4",
           "when": "view == projectList && viewItem =~ /:git(:|$)/"
+        },
+        {
+          "command": "project-tracker.publishToGitHub",
+          "group": "2_git@5",
+          "when": "view == projectList && viewItem =~ /:local(:|$)/"
         },
         {
           "command": "project-tracker.setProjectAlias",
