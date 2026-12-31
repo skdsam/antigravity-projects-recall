@@ -1,74 +1,54 @@
 # Project Tracker
 
-Project Tracker is a powerful extension designed to streamline your workspace management. It automatically tracks the project folders you use, provides a quick-access list in the Activity Bar, and offers handy tools to manage your project history with a focus on speed and visual clarity.
+Project Tracker is a powerful extension designed to streamline your workspace management across machines. It tracks your local projects, matches them accurately against your GitHub repositories by Git remote URL (even when folder names differ across machines), provides flexible alphabetical/status sorting and grouping, and integrates with AI agents via an MCP server.
 
-## 🚀 Features
+## Features
 
-- **📂 Automatic Project Tracking**: Never lose track of where you've been. The extension automatically maintains a history of folders used as projects.
-- **📁 Batch Import**: Select a parent folder (like your "Scratch" folder) and automatically import all its subfolders as individual projects in one go.
-- **📌 Pinned Projects**: Keep your most important work at the top. Mark projects as pinned for instant access regardless of how recently they were opened.
-- **🌿 Deep Git Integration**: 
-  - Real-time branch detection.
-  - **Dirty State** indicators (unsaved changes marked with `*`).
-  - **Change Badges**: See exactly how many files are modified (e.g., `[3]`) without opening the project.
-  - **☁️ GitHub Sync**:
-    - **Remote Status Detection**: Automatically shows if you are behind the GitHub remote with a badge.
-    - **🔴 Red Sync Badge**: A native red `↓` badge appears on the right side of the project entry when updates are available, making it instantly recognizable.
-    - **One-Click Pull**: Sync your projects instantly with the "Pull" button.
-- **🌍 External Repository Discovery**:
-  - **GitHub Inventory**: Browse your GitHub repositories (public and private) directly from the sidebar.
-  - **Instant Clone**: Clone and add remote repositories to your tracker with a single click.
-- **🎨 Visual Customization**: 
-  - **Custom Icons**: Assign unique icons to distinguish between project types.
-  - **Color Themes**: Use color-coded icons (Blue, Red, Green, etc.) for better visual organization.
-- **✨ Smart Tech Detection**: Automatically detects and displays the primary technology stack (Node.js, Python, Rust, Go, PHP, etc.).
-- **📁 Interactive Breakdown**: Expand project entries to see key files (README, package.json, etc.) and jump directly into them with a single click.
-- **🏠 Dedicated Sidebar**: A clean, focused view in the Activity Bar keeps your project history separate from the file explorer.
-- **⚠️ Smart Status Detection**: Visual alerts (red error icons) immediately inform you if a project folder has been moved or deleted.
-- **🗑️ Safe Management**: Easily remove project entries with a confirmation dialog to keep your list tidy.
-- **📈 Git Activity Sparklines**: See your development momentum at a glance with 7-day commit activity graphs (e.g., ` ▂▃▅▆▇`) built directly into project descriptions.
-- **👥 Top Contributors**: Discover the most active authors in any project. Expand a project to see a dedicated "Top Contributors" view.
-- **🤖 MCP Ready**: Built-in MCP server integration for advanced project discovery and external tool support. (Use via the `project-tracker` server).
+- **Alphabetical & Flexible Sorting**: Sort by **Alphabetical (A–Z)**, **Alphabetical (Z–A)**, **Most Recently Opened**, or **Git Status (Behind / Ahead / Dirty First)** right from the sidebar toolbar, with an option to keep pinned projects at the top.
+- **Cross-Machine GitHub Repo Matching**: Inspects each local project's actual Git remotes (`.git/config`, supporting HTTPS, SSH, multiple remotes, and worktrees) to normalize `owner/repo` and match against all your paginated GitHub repositories—so renamed local folders on different machines are recognized accurately and deleted folders can be easily re-cloned.
+- **Cross-Machine Metadata Sync**: Automatically syncs pins, custom icons, colors, display aliases, and tags keyed by GitHub `owner/repo` via VS Code Settings Sync, plus manual **Export / Import Config** backup files.
+- **Deep Git & GitHub Integration**:
+  - Real-time branch detection, dirty file badges (`[3]`), and 7-day commit activity sparklines (`▁▂▃▅▆▇`).
+  - **Ahead & Behind Badges**: Native `↓N` (red, behind), `↑N` (blue, ahead), and `↕` (diverged) badges with one-click **Pull**, **Push**, and **Sync (Pull & Push)**.
+  - **Branch Management**: Switch local branches or check out remote branches as proper local tracking branches with dirty-workspace warnings.
+  - **Search & Clone from GitHub**: Browse or quick-search uninstalled repositories, pick a branch, and optionally customize the local folder name when cloning.
+- **Flexible Organization**:
+  - **Display Aliases**: Rename how a project appears in the sidebar without renaming the folder on disk.
+  - **Tags & Grouping**: Tag projects (e.g., `#work`, `#backend`), group by Tag, Parent Folder, or GitHub Owner, and filter the sidebar live.
+  - **Watched Parent Folders**: Automatically discover new projects whenever folders are added to configured parent directories (plus manual Batch Import).
+- **Quick Actions & Maintenance**:
+  - Open in **Current Window** or **New Window** (configurable default), **Open in Integrated Terminal**, **Reveal in File Explorer**, and **Open on GitHub**.
+  - **Relocate Project Folder** for moved/renamed folders (preserving pins, icons, colors, aliases, and tags) and **Clean Up Missing Projects** in one click.
+- **Smart Tech Stack Detection**: Automatically detects TypeScript, Node.js, Python, Rust, Go, C#/.NET, Java, Flutter/Dart, PHP, Ruby, C/C++, Docker, and Web projects, with quick-open links to key files and Top Contributors.
+- **MCP Server Integration**: Built-in Model Context Protocol server (`mcp-server.js`) exposing `list_recent_projects`, `get_project_status`, and live IDE `open_project`.
 
-## 🛠️ Usage
+## Settings
 
-1. **Access the Tracker**: Look for the folder icon in your Activity Bar.
-2. **Open Projects**: Simply click a project name to open it in a new window.
-3. **Quick Search**: Use the search icon (🔍) in the view title to filter your projects by name or path.
-4. **Context Menu**: Right-click any project to:
-   - **Pin/Unpin** it.
-   - **Set Custom Icon**.
-   - **Set Custom Color**.
-   - **Remove** it from the list.
+| Setting | Default | Description |
+|---|---|---|
+| `project-tracker.sortOrder` | `alphabetical-asc` | Sort order: `alphabetical-asc`, `alphabetical-desc`, `recent`, or `git-status`. |
+| `project-tracker.pinnedFirst` | `true` | Keep pinned projects at the top regardless of sort order. |
+| `project-tracker.groupBy` | `none` | Group projects by `none`, `tag`, `parentFolder`, or `githubOwner`. |
+| `project-tracker.openInNewWindow` | `true` | Default window behavior when clicking a project. |
+| `project-tracker.defaultCloneDirectory` | `""` | Default parent folder for cloning GitHub repositories. |
+| `project-tracker.gitFetchIntervalMinutes` | `10` | Minutes between automatic background `git fetch` checks (`0` disables auto-fetch). |
+| `project-tracker.maxTrackedProjects` | `100` | Maximum tracked projects kept in history (pinned projects are never evicted). |
+| `project-tracker.watchedFolders` | `[]` | Parent directories watched for automatic project discovery. |
+| `project-tracker.syncMetadataByRepo` | `true` | Sync pins, icons, colors, aliases, and tags across machines by GitHub `owner/repo`. |
 
-## ⌨️ Available Commands
+## MCP Server Integration
 
-| Command | Title | Description |
-|---------|-------|-------------|
-| `project-tracker.searchProjects` | **Search Recent Projects** | Filter and open projects from your history. |
-| `project-tracker.addProjectFolder` | **Add Folder to Projects** | Manually add a folder to the tracker. |
-| `project-tracker.addProjectWorkspace` | **Add Parent Folder (Batch Import)** | Add a parent folder and automatically import its subfolders as projects. |
-| `project-tracker.refreshList` | **Refresh** | Manually refresh the project list status. |
-| `project-tracker.setProjectIcon` | **Set Project Icon** | Choose a custom icon for the project. |
-| `project-tracker.setProjectColor` | **Set Project Color** | Choose a custom theme color for the icon. |
-| `project-tracker.pullProject` | **Pull Updates** | Pull changes from the GitHub remote. |
-| `project-tracker.signInGitHub` | **Sign in to GitHub** | Authenticate with GitHub to enable sync and discovery features. |
+Point your MCP client to `mcp-server.js` in the extension directory to expose:
+- `list_recent_projects`: Filter by `search` or `tag`, sort by `alphabetical-asc` / `alphabetical-desc` / `recent`, and inspect live branch/dirty/ahead/behind status.
+- `get_project_status`: Inspect detailed Git remotes, status, tech stack, key files, 7-day sparkline, and top contributors by `path`, `name`, or `repoFullName`.
+- `open_project`: Dispatches an open request via `~/.project-tracker/open_request.json` so the running IDE opens the target folder immediately.
 
-## 🤝 MCP Server Integration
+## Development & Testing
 
-This extension includes a built-in MCP (Model Context Protocol) server, allowing AI agents and other tools to:
-- **List Recent Projects**: Programmatically access your project history.
-- **Open Projects**: Request the IDE to open specific project folders.
-- **Track Activity**: Automatically update project metadata via external requests.
-
-To use the MCP server, point your MCP client to the `mcp-server.js` file in the extension directory.
-
-
-## Technical Details
-
-- **Extension ID**: `skdsam.project-tracker`
-- **Supported Tech Stacks**: Node.js, Python, Rust, Go, PHP, Web (HTML/CSS/JS).
-- **Metadata Detection**: Automatically reads `.git/HEAD` for branch info and scans for project markers like `package.json`, `requirements.txt`, etc.
+```bash
+npm test
+npm run package
+```
 
 ---
 Built by SkdSam for a better developer experience.

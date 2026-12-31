@@ -29,13 +29,16 @@ copy /Y "extension.js" "%TARGET_DIR%\" >nul
 copy /Y "package.json" "%TARGET_DIR%\" >nul
 copy /Y "mcp-server.js" "%TARGET_DIR%\" >nul
 copy /Y "README.md" "%TARGET_DIR%\" >nul
+if exist "lib" (
+    xcopy /E /I /Y "lib" "%TARGET_DIR%\lib" >nul
+)
 if exist "assets" (
     xcopy /E /I /Y "assets" "%TARGET_DIR%\assets" >nul
 )
 
 :: Copy node_modules if it exists
 if exist "node_modules" (
-    echo [2/3] copying node_modules...
+    echo [2/3] Copying node_modules...
     xcopy /E /I /Y "node_modules" "%TARGET_DIR%\node_modules" >nul
 ) else (
     echo [2/3] node_modules not found, skipping copy...
@@ -51,7 +54,7 @@ echo   Installation Successful!
 echo ==============================================
 echo 1. Restart the Antigravity IDE.
 echo 2. Look for the "Projects" icon in the Activity Bar (left side).
-echo 3. Your recent projects will appear in the "Recent Projects" view.
+echo 3. Your projects will appear in the "Projects" view.
 echo ==============================================
 echo.
 pause

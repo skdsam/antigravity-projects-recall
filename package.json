@@ -1,8 +1,8 @@
 {
   "name": "project-tracker",
   "displayName": "Project Tracker",
-  "description": "Automatically track recent projects with advanced Git integration, pinning, and custom icons.",
-  "version": "1.2.0",
+  "description": "Automatically track projects with alphabetical sorting, GitHub remote matching across machines, advanced Git status, tags, aliases, and MCP integration.",
+  "version": "1.3.0",
   "publisher": "skdsam",
   "icon": "assets/icon.png",
   "engines": {
@@ -12,6 +12,7 @@
     "project manager",
     "recent projects",
     "git",
+    "github",
     "productivity",
     "file tracker"
   ],
@@ -21,7 +22,8 @@
   "activationEvents": [
     "onView:projectList",
     "onCommand:project-tracker.searchProjects",
-    "onCommand:project-tracker.openProject"
+    "onCommand:project-tracker.openProject",
+    "onCommand:project-tracker.cloneFromGitHub"
   ],
   "main": "./extension.js",
   "extensionKind": [
@@ -29,6 +31,85 @@
     "workspace"
   ],
   "contributes": {
+    "configuration": {
+      "title": "Project Tracker",
+      "properties": {
+        "project-tracker.sortOrder": {
+          "type": "string",
+          "enum": [
+            "alphabetical-asc",
+            "alphabetical-desc",
+            "recent",
+            "git-status"
+          ],
+          "enumDescriptions": [
+            "Sort projects alphabetically (A–Z)",
+            "Sort projects reverse-alphabetically (Z–A)",
+            "Sort projects by most recently opened",
+            "Sort projects by Git status (behind, ahead, dirty first)"
+          ],
+          "default": "alphabetical-asc",
+          "description": "Controls how projects are sorted in the Project Tracker sidebar and search list."
+        },
+        "project-tracker.pinnedFirst": {
+          "type": "boolean",
+          "default": true,
+          "description": "Keep pinned projects at the top of the list regardless of sort order."
+        },
+        "project-tracker.groupBy": {
+          "type": "string",
+          "enum": [
+            "none",
+            "tag",
+            "parentFolder",
+            "githubOwner"
+          ],
+          "enumDescriptions": [
+            "Show a flat list of projects",
+            "Group projects by assigned tags",
+            "Group projects by their parent folder on disk",
+            "Group projects by GitHub repository owner"
+          ],
+          "default": "none",
+          "description": "Optionally group projects in the sidebar."
+        },
+        "project-tracker.openInNewWindow": {
+          "type": "boolean",
+          "default": true,
+          "description": "Default behavior when clicking a project: open in a new window (true) or reuse the current window (false)."
+        },
+        "project-tracker.defaultCloneDirectory": {
+          "type": "string",
+          "default": "",
+          "description": "Default parent directory when cloning repositories from GitHub. Leave blank to use ~/.gemini/antigravity/scratch (if present) or your home directory."
+        },
+        "project-tracker.gitFetchIntervalMinutes": {
+          "type": "number",
+          "default": 10,
+          "minimum": 0,
+          "description": "Minimum minutes between automatic background `git fetch` checks per project. Set to 0 to disable automatic fetching."
+        },
+        "project-tracker.maxTrackedProjects": {
+          "type": "number",
+          "default": 100,
+          "minimum": 10,
+          "description": "Maximum number of tracked projects to keep in history. Pinned projects are never evicted."
+        },
+        "project-tracker.watchedFolders": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Parent directories to watch for automatic project discovery when new subfolders are added."
+        },
+        "project-tracker.syncMetadataByRepo": {
+          "type": "boolean",
+          "default": true,
+          "description": "Sync project pins, icons, colors, aliases, and tags across machines keyed by GitHub repository (owner/repo), even when local folder names differ."
+        }
+      }
+    },
     "viewsContainers": {
       "activitybar": [
         {
@@ -42,7 +123,7 @@
       "project-tracker-sidebar": [
         {
           "id": "projectList",
-          "name": "Recent Projects",
+          "name": "Projects",
           "icon": "$(history)"
         }
       ]
@@ -50,143 +131,398 @@
     "commands": [
       {
         "command": "project-tracker.openProject",
-        "title": "Open Project"
+        "title": "Open Project",
+        "category": "Project Tracker"
+      },
+      {
+        "command": "project-tracker.openProjectCurrentWindow",
+        "title": "Open in Current Window",
+        "category": "Project Tracker",
+        "icon": "$(window)"
+      },
+      {
+        "command": "project-tracker.openProjectNewWindow",
+        "title": "Open in New Window",
+        "category": "Project Tracker",
+        "icon": "$(empty-window)"
+      },
+      {
+        "command": "project-tracker.openInTerminal",
+        "title": "Open in Integrated Terminal",
+        "category": "Project Tracker",
+        "icon": "$(terminal)"
+      },
+      {
+        "command": "project-tracker.revealInExplorer",
+        "title": "Reveal in File Explorer",
+        "category": "Project Tracker",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "project-tracker.openOnGitHub",
+        "title": "Open on GitHub",
+        "category": "Project Tracker",
+        "icon": "$(github)"
       },
       {
         "command": "project-tracker.searchProjects",
-        "title": "Search Recent Projects",
+        "title": "Search Projects",
+        "category": "Project Tracker",
         "icon": "$(search)"
+      },
+      {
+        "command": "project-tracker.filterProjects",
+        "title": "Filter Sidebar Projects",
+        "category": "Project Tracker",
+        "icon": "$(filter)"
+      },
+      {
+        "command": "project-tracker.clearFilter",
+        "title": "Clear Sidebar Filter",
+        "category": "Project Tracker",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "project-tracker.changeSortOrder",
+        "title": "Change Sort Order",
+        "category": "Project Tracker",
+        "icon": "$(sort-precedence)"
+      },
+      {
+        "command": "project-tracker.changeGroupBy",
+        "title": "Change Project Grouping",
+        "category": "Project Tracker",
+        "icon": "$(group-by-ref-type)"
       },
       {
         "command": "project-tracker.addProjectFolder",
         "title": "Add Folder to Projects",
+        "category": "Project Tracker",
         "icon": "$(add)"
       },
       {
         "command": "project-tracker.addProjectWorkspace",
         "title": "Add Parent Folder (Batch Import)",
+        "category": "Project Tracker",
         "icon": "$(folder-library)"
+      },
+      {
+        "command": "project-tracker.manageWatchedFolders",
+        "title": "Manage Watched Parent Folders",
+        "category": "Project Tracker",
+        "icon": "$(eye)"
       },
       {
         "command": "project-tracker.removeProject",
         "title": "Remove from List",
+        "category": "Project Tracker",
         "icon": "$(trash)"
+      },
+      {
+        "command": "project-tracker.cleanupMissingProjects",
+        "title": "Clean Up Missing Projects",
+        "category": "Project Tracker",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "project-tracker.relocateProject",
+        "title": "Relocate Project Folder",
+        "category": "Project Tracker",
+        "icon": "$(folder-active)"
       },
       {
         "command": "project-tracker.refreshList",
         "title": "Refresh",
+        "category": "Project Tracker",
         "icon": "$(refresh)"
       },
       {
         "command": "project-tracker.pinProject",
         "title": "Pin Project",
+        "category": "Project Tracker",
         "icon": "$(pin)"
       },
       {
         "command": "project-tracker.unpinProject",
         "title": "Unpin Project",
+        "category": "Project Tracker",
         "icon": "$(pinned)"
+      },
+      {
+        "command": "project-tracker.setProjectAlias",
+        "title": "Set Display Alias",
+        "category": "Project Tracker",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "project-tracker.setProjectTags",
+        "title": "Set Project Tags",
+        "category": "Project Tracker",
+        "icon": "$(tag)"
       },
       {
         "command": "project-tracker.setProjectIcon",
         "title": "Set Project Icon",
+        "category": "Project Tracker",
         "icon": "$(symbol-file)"
       },
       {
         "command": "project-tracker.setProjectColor",
         "title": "Set Project Color",
+        "category": "Project Tracker",
         "icon": "$(color-mode)"
-      },
-      {
-        "command": "project-tracker.checkForUpdate",
-        "title": "Check for Updates"
       },
       {
         "command": "project-tracker.pullProject",
         "title": "Pull Updates",
+        "category": "Project Tracker",
         "icon": "$(cloud-download)"
+      },
+      {
+        "command": "project-tracker.pushProject",
+        "title": "Push Commits",
+        "category": "Project Tracker",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "project-tracker.syncProject",
+        "title": "Sync (Pull & Push)",
+        "category": "Project Tracker",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "project-tracker.switchBranch",
+        "title": "Switch Branch",
+        "category": "Project Tracker",
+        "icon": "$(git-branch)"
       },
       {
         "command": "project-tracker.cloneRepository",
         "title": "Clone Repository",
+        "category": "Project Tracker",
         "icon": "$(cloud-download)"
+      },
+      {
+        "command": "project-tracker.cloneFromGitHub",
+        "title": "Search & Clone from GitHub",
+        "category": "Project Tracker",
+        "icon": "$(repo-clone)"
       },
       {
         "command": "project-tracker.signInGitHub",
         "title": "Sign in to GitHub",
+        "category": "Project Tracker",
         "icon": "$(github)"
+      },
+      {
+        "command": "project-tracker.exportConfig",
+        "title": "Export Config & Repo Metadata",
+        "category": "Project Tracker",
+        "icon": "$(export)"
+      },
+      {
+        "command": "project-tracker.importConfig",
+        "title": "Import Config & Repo Metadata",
+        "category": "Project Tracker",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "project-tracker.openStorageFile",
+        "title": "Open Tracked Projects JSON",
+        "category": "Project Tracker",
+        "icon": "$(json)"
+      },
+      {
+        "command": "project-tracker.checkForUpdate",
+        "title": "Check for Updates",
+        "category": "Project Tracker"
       }
     ],
     "menus": {
       "view/title": [
         {
-          "command": "project-tracker.refreshList",
-          "group": "navigation",
+          "command": "project-tracker.changeSortOrder",
+          "group": "navigation@1",
           "when": "view == projectList"
         },
         {
-          "command": "project-tracker.addProjectFolder",
-          "group": "navigation",
-          "when": "view == projectList"
-        },
-        {
-          "command": "project-tracker.addProjectWorkspace",
-          "group": "navigation",
+          "command": "project-tracker.filterProjects",
+          "group": "navigation@2",
           "when": "view == projectList"
         },
         {
           "command": "project-tracker.searchProjects",
-          "group": "navigation",
+          "group": "navigation@3",
+          "when": "view == projectList"
+        },
+        {
+          "command": "project-tracker.addProjectFolder",
+          "group": "navigation@4",
+          "when": "view == projectList"
+        },
+        {
+          "command": "project-tracker.refreshList",
+          "group": "navigation@5",
+          "when": "view == projectList"
+        },
+        {
+          "command": "project-tracker.changeGroupBy",
+          "group": "1_organize@1",
+          "when": "view == projectList"
+        },
+        {
+          "command": "project-tracker.addProjectWorkspace",
+          "group": "2_discovery@1",
+          "when": "view == projectList"
+        },
+        {
+          "command": "project-tracker.manageWatchedFolders",
+          "group": "2_discovery@2",
+          "when": "view == projectList"
+        },
+        {
+          "command": "project-tracker.cloneFromGitHub",
+          "group": "2_discovery@3",
+          "when": "view == projectList"
+        },
+        {
+          "command": "project-tracker.cleanupMissingProjects",
+          "group": "3_maintenance@1",
+          "when": "view == projectList"
+        },
+        {
+          "command": "project-tracker.exportConfig",
+          "group": "4_sync@1",
+          "when": "view == projectList"
+        },
+        {
+          "command": "project-tracker.importConfig",
+          "group": "4_sync@2",
           "when": "view == projectList"
         },
         {
           "command": "project-tracker.signInGitHub",
-          "group": "navigation",
+          "group": "4_sync@3",
+          "when": "view == projectList"
+        },
+        {
+          "command": "project-tracker.openStorageFile",
+          "group": "5_advanced@1",
           "when": "view == projectList"
         }
       ],
       "view/item/context": [
         {
-          "command": "project-tracker.removeProject",
-          "group": "inline",
-          "when": "view == projectList"
-        },
-        {
-          "command": "project-tracker.removeProject",
-          "group": "1_modification",
-          "when": "view == projectList"
-        },
-        {
-          "command": "project-tracker.pinProject",
-          "group": "inline",
-          "when": "view == projectList && viewItem =~ /project(-behind)?$/"
-        },
-        {
-          "command": "project-tracker.unpinProject",
-          "group": "inline",
-          "when": "view == projectList && viewItem =~ /projectPinned(-behind)?$/"
-        },
-        {
-          "command": "project-tracker.setProjectIcon",
-          "group": "1_modification",
-          "when": "view == projectList && viewItem =~ /project(Pinned)?(-behind)?$/"
-        },
-        {
-          "command": "project-tracker.setProjectColor",
-          "group": "1_modification",
-          "when": "view == projectList && viewItem =~ /project(Pinned)?(-behind)?$/"
+          "command": "project-tracker.cloneFromGitHub",
+          "group": "inline@1",
+          "when": "view == projectList && viewItem == githubSection"
         },
         {
           "command": "project-tracker.pullProject",
-          "group": "inline",
-          "when": "view == projectList && viewItem =~ /project(Pinned)?-behind$/"
+          "group": "inline@1",
+          "when": "view == projectList && viewItem =~ /:behind(:|$)/"
+        },
+        {
+          "command": "project-tracker.pushProject",
+          "group": "inline@2",
+          "when": "view == projectList && viewItem =~ /:ahead(:|$)/"
+        },
+        {
+          "command": "project-tracker.pinProject",
+          "group": "inline@3",
+          "when": "view == projectList && viewItem =~ /^project(:|$)/"
+        },
+        {
+          "command": "project-tracker.unpinProject",
+          "group": "inline@3",
+          "when": "view == projectList && viewItem =~ /^projectPinned(:|$)/"
+        },
+        {
+          "command": "project-tracker.relocateProject",
+          "group": "inline@1",
+          "when": "view == projectList && viewItem == invalid-project"
+        },
+        {
+          "command": "project-tracker.removeProject",
+          "group": "inline@4",
+          "when": "view == projectList && viewItem =~ /^(project|projectPinned|invalid-project)(:|$)/"
+        },
+        {
+          "command": "project-tracker.openProjectCurrentWindow",
+          "group": "1_open@1",
+          "when": "view == projectList && viewItem =~ /^(project|projectPinned)(:|$)/"
+        },
+        {
+          "command": "project-tracker.openProjectNewWindow",
+          "group": "1_open@2",
+          "when": "view == projectList && viewItem =~ /^(project|projectPinned)(:|$)/"
+        },
+        {
+          "command": "project-tracker.openInTerminal",
+          "group": "1_open@3",
+          "when": "view == projectList && viewItem =~ /^(project|projectPinned)(:|$)/"
+        },
+        {
+          "command": "project-tracker.revealInExplorer",
+          "group": "1_open@4",
+          "when": "view == projectList && viewItem =~ /^(project|projectPinned)(:|$)/"
+        },
+        {
+          "command": "project-tracker.openOnGitHub",
+          "group": "1_open@5",
+          "when": "view == projectList && viewItem =~ /:gh(:|$)/"
+        },
+        {
+          "command": "project-tracker.pullProject",
+          "group": "2_git@1",
+          "when": "view == projectList && viewItem =~ /:behind(:|$)/"
+        },
+        {
+          "command": "project-tracker.pushProject",
+          "group": "2_git@2",
+          "when": "view == projectList && viewItem =~ /:ahead(:|$)/"
+        },
+        {
+          "command": "project-tracker.syncProject",
+          "group": "2_git@3",
+          "when": "view == projectList && viewItem =~ /:git(:|$)/"
+        },
+        {
+          "command": "project-tracker.setProjectAlias",
+          "group": "3_customize@1",
+          "when": "view == projectList && viewItem =~ /^(project|projectPinned)(:|$)/"
+        },
+        {
+          "command": "project-tracker.setProjectTags",
+          "group": "3_customize@2",
+          "when": "view == projectList && viewItem =~ /^(project|projectPinned)(:|$)/"
+        },
+        {
+          "command": "project-tracker.setProjectIcon",
+          "group": "3_customize@3",
+          "when": "view == projectList && viewItem =~ /^(project|projectPinned)(:|$)/"
+        },
+        {
+          "command": "project-tracker.setProjectColor",
+          "group": "3_customize@4",
+          "when": "view == projectList && viewItem =~ /^(project|projectPinned)(:|$)/"
+        },
+        {
+          "command": "project-tracker.relocateProject",
+          "group": "4_manage@1",
+          "when": "view == projectList && viewItem =~ /^(project|projectPinned|invalid-project)(:|$)/"
+        },
+        {
+          "command": "project-tracker.removeProject",
+          "group": "4_manage@2",
+          "when": "view == projectList && viewItem =~ /^(project|projectPinned|invalid-project)(:|$)/"
         }
       ]
     }
   },
   "scripts": {
     "package": "vsce package",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node --test test/*.test.js"
   },
   "author": "skdsam",
   "license": "MIT",
