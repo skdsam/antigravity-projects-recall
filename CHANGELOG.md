@@ -2,6 +2,10 @@
 
 All notable changes to the "antigravity-project-tracker" extension will be documented in this file.
 
+## [1.4.1]
+### Fixed
+- **Strict Folder Deduplication**: Guaranteed that watched parent folders (`project-tracker.watchedFolders`) and tracked project folders (`tracked_projects.json`) never contain duplicates—normalizing trailing slashes, mixed path separators, and Windows/macOS path casing across settings load/change, adding/importing/relocating folders, and MCP reads, while automatically merging metadata (pins, tags, aliases, icons, colors, repo info) when deduplicating.
+
 ## [1.4.0]
 ### Added
 - **Dual Project + GitHub Icons**: Folders linked to a GitHub repository now render a crisp light/dark-aware composite SVG icon showing both the **project/tech icon** (respecting custom icons and colors) and a **GitHub Octocat corner badge** (`project-tracker.showGitHubCornerBadge`), paired with a clickable **`$(github)` GitHub Quick Actions** inline button on every GitHub-linked project row for one-click Fetch, Pull, Push, Sync, Open PRs/Issues/Actions, or Copy URL.

@@ -27,6 +27,8 @@ const {
     parseLinkHeaderNext,
     runWithConcurrency,
     normalizePathKey,
+    dedupeFolderPaths,
+    dedupeProjects,
     matchesStatusPreset,
     computeProjectSummary
 } = require('../lib/projectUtils');
@@ -424,4 +426,69 @@ test('findDuplicateRepos detects duplicates and identifies latest vs older merge
     } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+});
+
+test('dedupeFolderPaths removes duplicate watched folders across trailing slashes and casing', () => {
+    const base = path.join(os.tmpdir(), 'PtWatchedTest');
+    const variants = [
+        base,
+        `${base}${path.sep}`,
+        `  ${base}  `,
+        '',
+        null,
+        undefined,
+        process.platform === 'win32' ? base.toLowerCase() : base,
+        path.join(os.tmpdir(), 'PtWatchedOther')
+    ];
+
+    const deduped = dedupeFolderPaths(variants);
+    assert.equal(deduped.length, 2);
+    assert.equal(deduped[0], path.resolve(base));
+    assert.equal(deduped[1], path.resolve(path.join(os.tmpdir(), 'PtWatchedOther')));
+});
+
+test('dedupeProjects collapses duplicate project folders and merges metadata', () => {
+    const p1 = path.join(os.tmpdir(), 'ProjAlpha');
+    const p1Dup = process.platform === 'win32' ? `${p1.toLowerCase()}${path.sep}` : `${p1}${path.sep}`;
+    const p2 = path.join(os.tmpdir(), 'ProjBeta');
+
+    const input = [
+        {
+            name: 'ProjAlpha',
+            path: p1,
+            lastAccessed: '2026-01-01T00:00:00Z',
+            pinned: false,
+            tags: ['work']
+        },
+        {
+            name: 'ProjAlpha',
+            path: p1Dup,
+            lastAccessed: '2026-05-01T00:00:00Z',
+            pinned: true,
+            alias: 'Alpha Custom',
+            icon: 'rocket',
+            color: 'charts.blue',
+            repoFullName: 'skdsam/proj-alpha',
+            tags: ['Work', 'priority']
+        },
+        {
+            name: 'ProjBeta',
+            path: p2,
+            lastAccessed: '2026-02-01T00:00:00Z',
+            pinned: false
+        },
+        { name: 'InvalidNoPath' }
+    ];
+
+    const deduped = dedupeProjects(input);
+    assert.equal(deduped.length, 2);
+    assert.equal(deduped[0].path, path.resolve(p1));
+    assert.equal(deduped[0].pinned, true);
+    assert.equal(deduped[0].lastAccessed, '2026-05-01T00:00:00Z');
+    assert.equal(deduped[0].alias, 'Alpha Custom');
+    assert.equal(deduped[0].icon, 'rocket');
+    assert.equal(deduped[0].color, 'charts.blue');
+    assert.equal(deduped[0].repoFullName, 'skdsam/proj-alpha');
+    assert.deepEqual(deduped[0].tags, ['work', 'priority']);
+    assert.equal(deduped[1].path, path.resolve(p2));
 });

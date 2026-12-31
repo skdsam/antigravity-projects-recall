@@ -14,7 +14,8 @@ const {
     getOpenRequestPath,
     getDisplayName,
     sortProjects,
-    normalizePathKey
+    normalizePathKey,
+    dedupeProjects
 } = require('./lib/projectUtils');
 
 const {
@@ -35,7 +36,7 @@ function readTrackedProjects() {
         const content = fs.readFileSync(storagePath, 'utf8');
         if (!content.trim()) return [];
         const parsed = JSON.parse(content);
-        return Array.isArray(parsed) ? parsed : [];
+        return Array.isArray(parsed) ? dedupeProjects(parsed) : [];
     } catch {
         return [];
     }

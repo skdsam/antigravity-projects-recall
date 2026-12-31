@@ -26,6 +26,8 @@ const {
     getOpenRequestPath,
     getDefaultCloneDir,
     normalizePathKey,
+    dedupeFolderPaths,
+    dedupeProjects,
     getDisplayName,
     getRelativeTimeString,
     sortProjects,
@@ -79,7 +81,7 @@ function activate(context) {
             defaultCloneDirectory: cfg.get('defaultCloneDirectory', ''),
             gitFetchIntervalMinutes: cfg.get('gitFetchIntervalMinutes', 10),
             maxTrackedProjects: cfg.get('maxTrackedProjects', 100),
-            watchedFolders: cfg.get('watchedFolders', []),
+            watchedFolders: dedupeFolderPaths(cfg.get('watchedFolders', [])),
             syncMetadataByRepo: cfg.get('syncMetadataByRepo', true),
             showGitHubCornerBadge: cfg.get('showGitHubCornerBadge', true),
             showGitHubLiveInfo: cfg.get('showGitHubLiveInfo', true)
@@ -123,10 +125,20 @@ function activate(context) {
             }
             const parsed = JSON.parse(content);
             if (!Array.isArray(parsed)) return [];
-            projectsCache = parsed;
+            const deduped = dedupeProjects(parsed);
+            const hadDuplicates = deduped.length !== parsed.length;
+            projectsCache = deduped;
             projectsCacheMtime = stat.mtimeMs;
-            rebuildProjectIndex(parsed);
-            return parsed;
+            rebuildProjectIndex(deduped);
+            if (hadDuplicates) {
+                try {
+                    fs.writeFileSync(storagePath, JSON.stringify(deduped, null, 2));
+                    projectsCacheMtime = fs.statSync(storagePath).mtimeMs;
+                } catch {
+                    // Ignore write-back error during read; in-memory list is already deduplicated
+                }
+            }
+            return deduped;
         } catch (e) {
             console.error('Project Tracker: Error parsing projects storage:', e);
             return projectsCache;
@@ -135,7 +147,8 @@ function activate(context) {
 
     function saveProjects(projects) {
         const cfg = getConfig();
-        const trimmed = trimProjectsPreservingPinned(projects, cfg.maxTrackedProjects);
+        const deduped = dedupeProjects(projects);
+        const trimmed = trimProjectsPreservingPinned(deduped, cfg.maxTrackedProjects);
         if (!fs.existsSync(path.dirname(storagePath))) {
             fs.mkdirSync(path.dirname(storagePath), { recursive: true });
         }
@@ -1364,8 +1377,29 @@ function activate(context) {
         // Ignore if storage dir cannot be watched
     }
 
+    let isCleaningWatchedFolders = false;
+
+    async function ensureUniqueWatchedFolders() {
+        if (isCleaningWatchedFolders) return;
+        const cfg = vscode.workspace.getConfiguration('project-tracker');
+        const raw = cfg.get('watchedFolders', []);
+        if (!Array.isArray(raw) || raw.length === 0) return;
+        const cleaned = dedupeFolderPaths(raw);
+        const changed = cleaned.length !== raw.length || cleaned.some((dir, idx) => dir !== raw[idx]);
+        if (!changed) return;
+        isCleaningWatchedFolders = true;
+        try {
+            await cfg.update('watchedFolders', cleaned, vscode.ConfigurationTarget.Global);
+        } catch {
+            // Ignore settings write errors (e.g., read-only settings)
+        } finally {
+            isCleaningWatchedFolders = false;
+        }
+    }
+
     // Initial startup
     trackCurrentFolders();
+    ensureUniqueWatchedFolders();
     scanWatchedFolders(true);
     setupWatchedFolders();
     refreshAllProjectsInBackground(false);
@@ -1375,6 +1409,7 @@ function activate(context) {
         if (e.affectsConfiguration('project-tracker')) {
             updateViewDescription();
             if (e.affectsConfiguration('project-tracker.watchedFolders')) {
+                ensureUniqueWatchedFolders();
                 setupWatchedFolders();
                 scanWatchedFolders(true);
             }
@@ -2397,7 +2432,7 @@ function activate(context) {
             openLabel: 'Add Folder'
         });
         if (result && result[0]) {
-            const folderPath = result[0].fsPath;
+            const folderPath = path.resolve(result[0].fsPath);
             let projects = getProjects();
             if (projects === null) projects = [];
 
@@ -2412,14 +2447,17 @@ function activate(context) {
                 };
                 enrichAndSyncProject(entry);
                 projects.unshift(entry);
+                saveProjects(projects);
+                projectDataProvider.refresh(true, false);
             } else {
                 projects[existingIndex].lastAccessed = new Date().toISOString();
                 enrichAndSyncProject(projects[existingIndex]);
                 const item = projects.splice(existingIndex, 1)[0];
                 projects.unshift(item);
+                saveProjects(projects);
+                projectDataProvider.refresh(true, false);
+                vscode.window.showInformationMessage(`"${path.basename(folderPath)}" is already in Projects.`);
             }
-            saveProjects(projects);
-            projectDataProvider.refresh(true, false);
         }
     }));
 
@@ -2474,9 +2512,10 @@ function activate(context) {
                 );
                 if (watchChoice === 'Watch Folder') {
                     const cfg = vscode.workspace.getConfiguration('project-tracker');
-                    const watched = cfg.get('watchedFolders', []);
-                    if (!watched.some(w => normalizePathKey(w) === normalizePathKey(parentFolderPath))) {
-                        await cfg.update('watchedFolders', [...watched, parentFolderPath], vscode.ConfigurationTarget.Global);
+                    const watched = dedupeFolderPaths(cfg.get('watchedFolders', []));
+                    const updated = dedupeFolderPaths([...watched, parentFolderPath]);
+                    if (updated.length !== watched.length) {
+                        await cfg.update('watchedFolders', updated, vscode.ConfigurationTarget.Global);
                     }
                 }
             } else {
@@ -2489,7 +2528,7 @@ function activate(context) {
 
     context.subscriptions.push(vscode.commands.registerCommand('project-tracker.manageWatchedFolders', async () => {
         const cfg = vscode.workspace.getConfiguration('project-tracker');
-        const watched = cfg.get('watchedFolders', []);
+        const watched = dedupeFolderPaths(cfg.get('watchedFolders', []));
 
         const items = [
             { label: '$(add) Add Watched Parent Folder...', action: 'add' },
@@ -2515,10 +2554,12 @@ function activate(context) {
                 openLabel: 'Watch Parent Folder'
             });
             if (picked && picked[0]) {
-                const dir = picked[0].fsPath;
+                const dir = path.resolve(picked[0].fsPath);
                 if (!watched.some(w => normalizePathKey(w) === normalizePathKey(dir))) {
-                    await cfg.update('watchedFolders', [...watched, dir], vscode.ConfigurationTarget.Global);
+                    await cfg.update('watchedFolders', dedupeFolderPaths([...watched, dir]), vscode.ConfigurationTarget.Global);
                     vscode.window.showInformationMessage(`Now watching "${dir}" for new projects.`);
+                } else {
+                    vscode.window.showInformationMessage(`Already watching "${dir}".`);
                 }
             }
         } else if (selected.action === 'scan') {
@@ -2527,7 +2568,7 @@ function activate(context) {
                 vscode.window.showInformationMessage('No new projects found in watched folders.');
             }
         } else if (selected.action === 'remove') {
-            const updated = watched.filter(w => normalizePathKey(w) !== normalizePathKey(selected.dir));
+            const updated = dedupeFolderPaths(watched.filter(w => normalizePathKey(w) !== normalizePathKey(selected.dir)));
             await cfg.update('watchedFolders', updated, vscode.ConfigurationTarget.Global);
             vscode.window.showInformationMessage(`Stopped watching "${selected.dir}".`);
         }
@@ -2585,7 +2626,7 @@ function activate(context) {
         });
         if (!picked || !picked[0]) return;
 
-        const newPath = picked[0].fsPath;
+        const newPath = path.resolve(picked[0].fsPath);
         let projects = getProjects();
         if (!projects) return;
 

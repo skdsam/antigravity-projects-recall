@@ -2,7 +2,7 @@
   "name": "project-tracker",
   "displayName": "Project Tracker",
   "description": "Track projects across machines with dual Project + GitHub icons, alphabetical sorting, remote URL matching, bulk updates, duplicate detection, live GitHub Actions/PRs/Issues, script runner, and MCP integration.",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "publisher": "skdsam",
   "icon": "assets/icon.png",
   "engines": {
